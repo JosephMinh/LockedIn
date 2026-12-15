@@ -299,7 +299,7 @@ lk_spawn_snapshot() {  # <id>
 # have not changed. A source that cannot prove its structure returns
 # "<digest>:untracked", which disables the skip.
 lk_source_snapshot() {  # <ids>
-  local ids=$1 source kind target digest lines='' id meta_struct f
+  local ids=$1 source kind target digest lines='' id meta_struct f untracked=''
   source=$(lk_source_setting)
   kind=${source%%:*}
   target=${source#*:}
@@ -312,13 +312,16 @@ lk_source_snapshot() {  # <ids>
       done
       ;;
     command)
-      if "$target" snapshot >/dev/null 2>&1; then
-        lines=$("$target" snapshot 2>/dev/null || true)
+      if lines=$("$target" snapshot 2>/dev/null); then
+        :
       else
+        # No structural snapshot: ids alone cannot prove that a task did not
+        # just flip live, so callers must not trust this hash for a skip.
         lines=$ids
+        untracked=':untracked'
       fi
       ;;
-    *) lines=$ids ;;
+    *) lines=$ids; untracked=':untracked' ;;
   esac
   while IFS= read -r id; do
     [ -n "$id" ] || continue
@@ -328,6 +331,5 @@ lk_source_snapshot() {  # <ids>
     fi
   done <<< "$ids"
   digest=$(lk_hash_sha256 "$lines") || return 1
-  [ "$kind" = command ] || [ "$kind" = file ] || digest="$digest:untracked"
-  printf '%s\n' "$digest"
+  printf '%s%s\n' "$digest" "$untracked"
 }

@@ -114,6 +114,9 @@ start=$SECONDS
 # Once every enrolled task is done, the marker proves nothing is active.
 for f in "$TASKS"/*.task; do sed -i 's/^state: .*/state: done/' "$f"; done
 set_time $((t + 1000)); scan
+touch -d "@$FM_TEST_EPOCH" "$MARKER"
 if "$LOCKEDIN" needed; then fail 'needed kept reporting supervision after every commitment was done'; fi
+touch -d "@$((FM_TEST_EPOCH - 1000))" "$MARKER"
+"$LOCKEDIN" needed || fail 'a stale marker proved nothing to do'
 
 pass 'owner-gated ledger, cadence reset, and notification dispatch'

@@ -378,6 +378,7 @@ lk_needed() {
   [ -n "$ids" ] || return 1
   snapshot=$(lk_quick_evidence "$ids") || return 0
   if [[ "$snapshot" != *:untracked ]] && [ ! -e "$LK_PROGRESS" ] && [ ! -L "$LK_PROGRESS" ] &&
+      [ "$(lk_marker_age)" -lt "$LK_REVIEW_SECS" ] &&
       lk_marker_matches "$snapshot" && grep -Fxq 'active=0' "$LK_MARKER" 2>/dev/null; then
     return 1
   fi

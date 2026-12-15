@@ -5,12 +5,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 . tests/lib.sh
 
 new_fixture command
+export LOCKEDIN_TEST_STATE=$FIXTURE/task-state
+printf 'in_flight\n' > "$LOCKEDIN_TEST_STATE"
 cat > "$FIXTURE/bin/source" <<'SH'
 #!/usr/bin/env bash
 [ "${1:-}" = show ] || exit 2
 case "${2:-}" in
   cmd-1|cmd-2)
-    printf 'id: %s\nstate: in_flight\nheld: no\nblocked: no\npriority: 2\n' "$2"
+    state=$(cat "$LOCKEDIN_TEST_STATE" 2>/dev/null || printf in_flight)
+    printf 'id: %s\nstate: %s\nheld: no\nblocked: no\npriority: 2\n' "$2" "$state"
     printf 'created: 2026-01-02\nblocked_by: none\nrepo: -\nactive: no\n'
     printf 'body: "Owner: Test\\nFinish line: Deliver\\nNext action: Continue"\n'
     ;;
@@ -39,6 +42,18 @@ set_time $((FM_TEST_EPOCH + 1000)); scan
 [ -f "$LOCKEDIN_STATE/.review-progress" ] || fail 'a batched scan did not save its cursor'
 scan
 [ ! -e "$LOCKEDIN_STATE/.review-progress" ] || fail 'the resumed scan did not finish and clear its cursor'
+printf 'scan_batch=16\n' >> "$LOCKEDIN_CONFIG"
+
+# A snapshot-less command source can never prove that a task did not just flip
+# live, and a stale marker is not proof either.
+printf 'done\n' > "$LOCKEDIN_TEST_STATE"
+set_time $((FM_TEST_EPOCH + 2000)); scan
+grep -Fxq 'active=0' "$MARKER" || fail 'all-done scan did not prove nothing active'
+touch -d "@$FM_TEST_EPOCH" "$MARKER"
+printf 'in_flight\n' > "$LOCKEDIN_TEST_STATE"
+"$LOCKEDIN" needed || fail 'needed stalled after a task flipped live with a snapshot-less source'
+touch -d "@$((FM_TEST_EPOCH - 1000))" "$MARKER"
+"$LOCKEDIN" needed || fail 'a stale marker proved nothing to do'
 
 # A source that cannot answer is a hard read failure, not a silent retirement.
 cat > "$FIXTURE/bin/source" <<'SH'
@@ -55,7 +70,7 @@ grep -Fq 'native_failure=1' "$LOCKEDIN_STATE/.review-marker" || fail 'failed sca
 [ "$(cat "$LOCKEDIN_STATE/.review-failure" 2>/dev/null)" = 2 ] || fail 'failed scan did not record the failure episode'
 grep -F 'kind=scan_failed status=2' "$FAILURES" >/dev/null || fail 'failed scan did not log the failure'
 grep -F 'lockedin-review:scan-failure:2' "$QUEUE" >/dev/null || fail 'failed scan did not queue a failure notice'
-"$LOCKEDIN" needed || true  # conservative: an outage must ask for supervision
+"$LOCKEDIN" needed || fail 'needed under-reported during a source outage'
 out=$("$LOCKEDIN" audit) || fail 'audit failed on a live scan failure'
 assert_contains "$out" 'type=scan_failing' 'audit did not surface the live scan failure'
 

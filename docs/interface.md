@@ -84,8 +84,10 @@ Repo: /path            (also Repository, Worktree, Project)
 
 A command source may also implement `snapshot`, which must print a structural
 digest of the source (no free-text bodies). When `snapshot` is absent or fails,
-LockedIn uses the enrolled-id list as its snapshot, which only makes the
-unchanged-scan shortcut less effective, never incorrect.
+the snapshot is marked untracked: LockedIn still scans, but it will not use the
+snapshot to skip a scan or to prove that nothing needs supervision. LockedIn
+also treats a marker older than `review_secs` as no proof, so a scheduler gated
+on `needed` still gets a scan at least that often.
 
 `activity_probe` is `command:<executable>` and is called as
 `<executable> active <id>`. Exit 0 only on positive evidence that the agent is
