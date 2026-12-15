@@ -1,0 +1,6 @@
+[Unit]
+Description=LockedIn commitment review scan
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lockedin scan

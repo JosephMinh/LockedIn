@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the LockedIn weekly audit
+
+[Timer]
+OnCalendar=Mon 04:15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

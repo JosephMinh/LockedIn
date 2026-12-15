@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Optional firstmate notification bridge: turn a LockedIn queue row into a
+# firstmate check wake. Use as notify_command.
+#
+#   FIRSTMATE_HOME       firstmate checkout (required)
+#   FIRSTMATE_STATE      firstmate state dir (default $FIRSTMATE_HOME/state)
+set -eu
+: "${FIRSTMATE_HOME:?set FIRSTMATE_HOME to the firstmate checkout}"
+export FM_HOME=$FIRSTMATE_HOME
+export FM_STATE_OVERRIDE=${FIRSTMATE_STATE:-$FIRSTMATE_HOME/state}
+# shellcheck source=/dev/null
+. "$FIRSTMATE_HOME/bin/fm-wake-lib.sh"
+key=${LOCKEDIN_NOTIFICATION_KEY:?}
+payload=${LOCKEDIN_NOTIFICATION_PAYLOAD:?}
+fm_wake_append check "$key" "$payload"

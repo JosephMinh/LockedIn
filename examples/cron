@@ -1,0 +1,7 @@
+# LockedIn cron example. Adjust the binary path.
+# Review pass every minute (bounded to 180 seconds, batched by scan_batch).
+* * * * * /home/me/.local/bin/lockedin scan >/dev/null 2>&1
+# Optional: deliver queued reminders through notify_command.
+* * * * * /home/me/.local/bin/lockedin dispatch >/dev/null 2>&1
+# Weekly audit (prunes logs and files findings).
+15 4 * * 1 /home/me/.local/bin/lockedin audit --scheduled >/dev/null 2>&1

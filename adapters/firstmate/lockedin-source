@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Optional firstmate task-source adapter.
+#
+#   lockedin-source show <id>   -> LockedIn record format v1 on stdout
+#
+# Environment:
+#   FIRSTMATE_HOME         firstmate home (required)
+#   FIRSTMATE_DATA         backlog data dir (default $FIRSTMATE_HOME/data)
+#   FIRSTMATE_STATE        firstmate state dir (default $FIRSTMATE_HOME/state)
+#   FIRSTMATE_TASKS_AXI    tasks-axi executable (default: tasks-axi on PATH)
+#   FIRSTMATE_BACKLOG_FILE optional --file for a markdown backlog
+set -eu
+op=${1:-}
+id=${2:-}
+: "${FIRSTMATE_HOME:?set FIRSTMATE_HOME to the firstmate checkout}"
+DATA=${FIRSTMATE_DATA:-$FIRSTMATE_HOME/data}
+STATE=${FIRSTMATE_STATE:-$FIRSTMATE_HOME/state}
+AXI=${FIRSTMATE_TASKS_AXI:-tasks-axi}
+
+case "$op" in
+  show) ;;
+  *) exit 2 ;;
+esac
+[ -n "$id" ] || exit 2
+
+set -- show "$id"
+[ -z "${FIRSTMATE_BACKLOG_FILE:-}" ] || set -- "$@" --file "$FIRSTMATE_BACKLOG_FILE"
+out=$(cd "$DATA" 2>/dev/null && "$AXI" "$@" 2>&1) || {
+  printf '%s\n' "$out" | grep -q '^code: NOT_FOUND$' && exit 3
+  exit 2
+}
+
+field() { printf '%s\n' "$out" | sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" | head -1; }
+state=$(field state); held=$(field held); blocked=$(field blocked)
+priority=$(field priority); created=$(field created); blocked_by=$(field blocked_by)
+repo=$(field repo); body=$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*body: "\(.*\)"$/\1/p' | head -1)
+state=${state//\"/}; held=${held//\"/}; blocked=${blocked//\"/}; priority=${priority//\"/}
+created=${created//\"/}; repo=${repo//\"/}
+[ "$repo" != - ] || repo=-
+[ -n "$blocked_by" ] || blocked_by=none
+spawn=
+if [ -f "$STATE/$id.meta" ] && [ ! -L "$STATE/$id.meta" ]; then
+  spawn=$(sed -n 's/^spawn_gen=//p' "$STATE/$id.meta" | tail -1 || true)
+  [ -n "$spawn" ] || spawn=$(sed -n 's/^window=//p' "$STATE/$id.meta" | tail -1 || true)
+  [ -n "$spawn" ] || spawn=$(sed -n 's/^generation=//p' "$STATE/$id.meta" | tail -1 || true)
+fi
+printf 'id: %s\n' "$id"
+printf 'state: %s\n' "${state:-queued}"
+printf 'held: %s\n' "${held:-no}"
+printf 'blocked: %s\n' "${blocked:-no}"
+printf 'priority: %s\n' "${priority:--}"
+printf 'created: %s\n' "${created:--}"
+printf 'blocked_by: %s\n' "$blocked_by"
+printf 'repo: %s\n' "${repo:--}"
+printf 'active: no\n'
+[ -z "$spawn" ] || printf 'spawn: %s\n' "$spawn"
+printf 'body: "%s"\n' "$body"
