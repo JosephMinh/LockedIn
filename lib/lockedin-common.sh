@@ -20,7 +20,13 @@ LK_CONFIG_KEYS='task_source activity_probe delivery_probe notify_command discord
 
 lk_load_config() {
   local line key value lkname
-  [ -f "$LK_CONFIG_FILE" ] && [ ! -L "$LK_CONFIG_FILE" ] || return 0
+  [ -e "$LK_CONFIG_FILE" ] || [ -L "$LK_CONFIG_FILE" ] || return 0
+  # The config can hold a Discord webhook (a capability URL), so it follows the
+  # same owner-only rule as every other state file.
+  if ! lk_private_file_path "$LK_CONFIG_FILE"; then
+    printf 'lockedin: config must be an owner-only 0600 regular file: %s\n' "$LK_CONFIG_FILE" >&2
+    return 2
+  fi
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in ''|'#'*) continue ;; esac
     case "$line" in *=*) ;; *) continue ;; esac

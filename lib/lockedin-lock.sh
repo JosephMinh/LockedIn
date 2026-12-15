@@ -12,15 +12,16 @@ lk_pid_alive() {  # <pid>
 }
 
 lk_lock_acquire() {  # <lockdir> [timeout-seconds]
-  local lockdir=$1 timeout=${2:-60} waited=0 pid age mtime now
+  local lockdir=$1 timeout=${2:-60} limit waited=0 pid age mtime now
   case "$timeout" in ''|*[!0-9]*) timeout=60 ;; esac
+  limit=$((timeout * 10))  # loop iterations are tenths of a second
   while ! mkdir "$lockdir" 2>/dev/null; do
     pid=$(cat "$lockdir/pid" 2>/dev/null || true)
     if [ -n "$pid" ] && ! lk_pid_alive "$pid"; then
       now=$(date +%s 2>/dev/null || printf 0)
       mtime=$(lk_mtime "$lockdir" 2>/dev/null || printf 0)
       age=$((now - mtime))
-      [ "$age" -ge "$LK_LOCK_STALE_SECS" ] || [ "$waited" -ge "$timeout" ] || {
+      [ "$age" -ge "$LK_LOCK_STALE_SECS" ] || [ "$waited" -ge "$limit" ] || {
         sleep 0.1; waited=$((waited + 1)); continue;
       }
       # Re-check the recorded owner right before reclaiming.
@@ -28,7 +29,7 @@ lk_lock_acquire() {  # <lockdir> [timeout-seconds]
       rm -rf -- "$lockdir" 2>/dev/null || true
       continue
     fi
-    [ "$waited" -lt "$timeout" ] || return 1
+    [ "$waited" -lt "$limit" ] || return 1
     sleep 0.1
     waited=$((waited + 1))
   done

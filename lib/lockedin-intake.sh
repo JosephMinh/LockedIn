@@ -81,7 +81,7 @@ lk_enroll() {  # <id> <request> [supplied-digest]
     else
       local ready_status=$?
       if [ "$status" -eq 0 ]; then
-        printf '<!-- lockedin-cancel:v1 id=%s scope=%s -->\n' "$id" "$own" >> "$LK_LEDGER" || ready_status=2
+        lk_ledger_append_locked "<!-- lockedin-cancel:v1 id=$id scope=$own -->" || ready_status=2
       fi
       status=$ready_status
     fi

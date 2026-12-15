@@ -29,6 +29,9 @@ never depend on firstmate, Pi, or any one agent harness in its core.
 
 - Keep the core bash 3.2-compatible: no associative arrays, no `mapfile` dependency.
 - State directories are 0700 and every state file is 0600; refuse symlinks.
+  The config is 0600 too because it can hold a Discord webhook.
+- A nonzero `scan` records one failure episode (marker, failure log, queued
+  notice) and the weekly audit surfaces it; a successful scan clears it.
 - Ledger, queue, and acceptance mutations hold their lock and use atomic rename.
 - Evidence tiers are the product: weak activity (status lines, progress/heartbeat
   markers, mtimes, body edits) must never move a cadence. Back-off happens only

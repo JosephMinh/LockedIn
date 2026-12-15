@@ -40,6 +40,7 @@ lk_queue_append_locked() {  # <kind> <key> <payload>
 
 lk_queue_append() {  # <kind> <key> <payload>
   local status=0
+  lk_ensure_private_dir "$LK_STATE" || return 1
   lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
   lk_queue_append_locked "$@" || status=$?
   lk_lock_release "$LK_QUEUE_LOCK"
@@ -53,7 +54,8 @@ lk_queue_keys_locked() {  # <kind>
 }
 
 lk_queue_keys() {  # <kind>
-  local kind=$1 status=0 out
+  local kind=$1 out
+  lk_ensure_private_dir "$LK_STATE" || return 1
   lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
   out=$(lk_queue_keys_locked "$kind")
   lk_lock_release "$LK_QUEUE_LOCK"
@@ -128,6 +130,7 @@ lk_clear_ack() {  # <task-id>
 # rows. Returns 0 even when the key was already absent (idempotent).
 lk_ack_key() {  # <key>
   local key=$1 status=0 kind payload id fp
+  lk_ensure_private_dir "$LK_STATE" || return 1
   lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
   while IFS=$'\t' read -r _ _ kind rkey payload; do
     [ "$kind" = reminder ] || continue

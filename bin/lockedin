@@ -73,9 +73,11 @@ lk_print_notifications() {
   local kind='' json=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --kind) kind=${2:-}; shift 2 ;;
+      --kind)
+        [ "$#" -ge 2 ] || { printf 'lockedin: --kind needs a value\n' >&2; return 2; }
+        kind=$2; shift 2 ;;
       --json) json=1; shift ;;
-      *) shift ;;
+      *) printf 'lockedin: unknown notifications argument: %s\n' "$1" >&2; return 2 ;;
     esac
   done
   if [ "$json" -eq 1 ]; then
@@ -118,6 +120,10 @@ lk_scan_command() {
   fi
   if [ "$rc" -eq 0 ]; then
     lk_clear_failure || rc=2
+  else
+    # The failure episode is once-only via the marker; never mask the scan's
+    # own status with the reporting status.
+    lk_report_failure "$rc" || true
   fi
   return "$rc"
 }
@@ -129,7 +135,7 @@ case "$subcommand" in
   scan-work) lk_scan ;;
   needed) lk_needed ;;
   ready) lk_ready ;;
-  audit) lk_run_audit ;;
+  audit) { [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --scheduled ]; }; } || exit 2; lk_run_audit ;;
   report-failure) [ "$#" -eq 1 ] || exit 2; lk_report_failure "$1" ;;
   record-ack) [ "$#" -eq 2 ] || exit 2; lk_record_ack "$1" "$2" ;;
   notifications) lk_print_notifications "$@" ;;

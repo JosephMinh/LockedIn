@@ -23,6 +23,7 @@ cat > "$FIXTURE/bin/active" <<'SH'
 SH
 chmod +x "$FIXTURE/bin/source" "$FIXTURE/bin/active"
 printf 'task_source=command:%s\nactivity_probe=command:%s\n' "$FIXTURE/bin/source" "$FIXTURE/bin/active" > "$LOCKEDIN_CONFIG"
+chmod 600 "$LOCKEDIN_CONFIG"
 
 enroll cmd-1 77777777-7777-7777-7777-777777777777
 enroll cmd-2 88888888-8888-8888-8888-888888888888
@@ -51,5 +52,11 @@ if "$LOCKEDIN" scan > "$FIXTURE/failing-scan" 2>&1; then
 fi
 [ -f "$LOCKEDIN_STATE/.review-marker" ] || fail 'failed scan wrote no marker'
 grep -Fq 'native_failure=1' "$LOCKEDIN_STATE/.review-marker" || fail 'failed scan did not record a native failure'
+[ "$(cat "$LOCKEDIN_STATE/.review-failure" 2>/dev/null)" = 2 ] || fail 'failed scan did not record the failure episode'
+grep -F 'kind=scan_failed status=2' "$FAILURES" >/dev/null || fail 'failed scan did not log the failure'
+grep -F 'lockedin-review:scan-failure:2' "$QUEUE" >/dev/null || fail 'failed scan did not queue a failure notice'
+"$LOCKEDIN" needed || true  # conservative: an outage must ask for supervision
+out=$("$LOCKEDIN" audit) || fail 'audit failed on a live scan failure'
+assert_contains "$out" 'type=scan_failing' 'audit did not surface the live scan failure'
 
 pass 'command task source and activity probe protocol'

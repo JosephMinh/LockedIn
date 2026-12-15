@@ -87,8 +87,11 @@ delivered.
 ## Scheduling
 
 Run `scan` every minute and `audit --scheduled` weekly. A scan is bounded to 180
-seconds and processes at most `scan_batch` (default 16) enrolled tasks per pass,
-resuming from a cursor, so a large ledger cannot wedge a scheduler.
+seconds (the example systemd unit sets `TimeoutStartSec=200`) and processes at most
+`scan_batch` (default 16) enrolled tasks per pass, resuming from a cursor, so a
+large ledger cannot wedge a scheduler. A nonzero scan records one failure
+episode (marker, failure log, queued notice) which the weekly audit surfaces;
+the next successful scan clears it.
 
 systemd user units are in [`examples/systemd`](examples/systemd):
 
@@ -104,7 +107,8 @@ A cron equivalent is in [`examples/cron`](examples/cron).
 ## Configuration
 
 Configuration lives in `$LOCKEDIN_HOME/config/lockedin.conf` as `key=value`
-lines. Environment variables named `LOCKEDIN_<KEY>` override the file. See
+lines. The file must be owner-only (0600) because it can hold a Discord webhook.
+Environment variables named `LOCKEDIN_<KEY>` override the file. See
 [`examples/lockedin.conf`](examples/lockedin.conf) and
 [docs/interface.md](docs/interface.md) for the full reference. Commonly used:
 
@@ -196,7 +200,8 @@ bash tests/run-tests.sh
 
 The suite covers active-work silence, silent tripling to the cap, one Discord
 notice per day, weak-only activity immunity, action/strong resets, held/done
-cadence reset, the owner-gated ledger, notification dispatch, the weekly audit,
+cadence reset, the owner-gated ledger, notification dispatch, scan-failure
+recording and audit surfacing, enrollment race recovery, the weekly audit,
 and shell syntax plus `shellcheck` when installed.
 
 ## License

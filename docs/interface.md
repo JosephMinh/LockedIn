@@ -12,16 +12,16 @@ lockedin <command> [args]
 
 | command | exit status | behaviour |
 | --- | --- | --- |
-| `scan` | 0 ok, 2 task source unreadable | one bounded review pass; queues due reminders |
+| `scan` | 0 ok, 2 task source unreadable | one bounded review pass; queues due reminders and records a failure episode on nonzero exit |
 | `scan-work` | same | internal unbounded body used by `scan` |
-| `needed` | 0 supervision needed, 1 provably not | cheap check for a scheduler |
+| `needed` | 0 supervision needed, 1 provably not | cheap check for a scheduler; conservative 0 whenever a live enrollment exists |
 | `ready` | 0 | ordered next work with continuation fields |
-| `notifications [--kind K] [--json]` | 0 | pending queue rows |
+| `notifications [--kind K] [--json]` | 0, 2 unknown argument | pending queue rows |
 | `ack <key>` | 0 idempotent, 2 receipt error | consume rows and record review receipts |
 | `dispatch` | 0 delivered, 1 delivery failed, 2 not configured | run `notify_command`, ack successes |
 | `record-ack <id> <fp>` | 0, 2 invalid | write an owner receipt manually |
 | `report-failure <status>` | 0, 2 invalid | record a failed scan episode once |
-| `audit [--scheduled]` | 0 clean, 1 finding delivery failed | weekly summary and pruning |
+| `audit [--scheduled]` | 0 clean, 1 finding delivery failed, 2 bad argument | weekly summary and pruning |
 | `owner init` | 0 | create the owner token if absent |
 | `owner show` | 0 | print the owner token path |
 | `accept <id> <request> <digest>` | 0, 3 refused | record a one-shot acceptance |
@@ -235,8 +235,16 @@ Quiet scans write nothing.
 - `$LOCKEDIN_STATE/.review-progress` holds the batch cursor when a scan stops
   after `scan_batch` tasks. The next scan resumes after it.
 - `$LOCKEDIN_STATE/.review-failure` exists only while scans are failing. A
-  successful scan removes it. `report-failure <status>` queues one failure
-  notification, appends to the failure log, and writes the marker.
+  successful scan removes it. A nonzero `scan` exit calls `report-failure` with
+  that status, which queues one failure notification, appends to the failure
+  log, and writes the marker; the manual `report-failure <status>` command does
+  the same. The original scan status is still returned to the caller.
+
+`needed` returns 1 only when the enrollment set is empty, or when a matching
+fresh marker proves `active=0`. The marker's `active=` is 1 if the last scan saw
+any eligible, active, or unreadable task, and 0 only when every enrolled task was
+done. With live enrollments it therefore returns 0 conservatively; it never
+under-reports the need for supervision.
 
 A scan is skipped when the marker is younger than `review_secs`, the source
 snapshot matches, and no follow-up is due. A skipped scan is why a fifteen-minute
@@ -267,6 +275,8 @@ audit exits non-zero, leaving the caller's weekly stamp unadvanced so it retries
 
 - State and data directories are 0700; tokens, ledgers, logs, markers, and
   queue files are 0600 and must be owned by the running user.
+- The config file can hold a Discord webhook, so it must be an owner-only 0600
+  regular file; LockedIn refuses to start otherwise.
 - Symlinks are refused for every state file and directory.
 - The ledger, queue, and acceptance are mutated under locks with atomic rename.
 - Enrollment and cancellation are owner-token gated.

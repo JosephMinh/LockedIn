@@ -57,6 +57,7 @@ exit 1
 SH
 chmod +x "$FIXTURE/bin/fail-finding"
 printf 'finding_command=%s\n' "$FIXTURE/bin/fail-finding" > "$failing/config/lockedin.conf"
+chmod 600 "$failing/config/lockedin.conf"
 LOCKEDIN_HOME=$failing LOCKEDIN_STATE=$failing/state LOCKEDIN_DATA=$failing/data LOCKEDIN_CONFIG=$failing/config/lockedin.conf \
   "$LOCKEDIN" report-failure 2 >/dev/null || true
 if LOCKEDIN_HOME=$failing LOCKEDIN_STATE=$failing/state LOCKEDIN_DATA=$failing/data LOCKEDIN_CONFIG=$failing/config/lockedin.conf \
@@ -64,6 +65,7 @@ if LOCKEDIN_HOME=$failing LOCKEDIN_STATE=$failing/state LOCKEDIN_DATA=$failing/d
   fail 'audit reported success although its finding could not be filed'
 fi
 grep -F 'type=scan_failing' "$FIXTURE/failing.out" >/dev/null || fail 'failing audit lost the anomaly report'
+chmod 600 "$failing/config/lockedin.conf"
 : > "$failing/config/lockedin.conf"
 LOCKEDIN_HOME=$failing LOCKEDIN_STATE=$failing/state LOCKEDIN_DATA=$failing/data LOCKEDIN_CONFIG=$failing/config/lockedin.conf \
   "$LOCKEDIN" audit >/dev/null || fail 'audit did not recover once filing worked'

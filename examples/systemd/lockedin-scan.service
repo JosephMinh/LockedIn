@@ -3,4 +3,6 @@ Description=LockedIn commitment review scan
 
 [Service]
 Type=oneshot
+# The scan bounds itself to 180 seconds; leave systemd room to reap it.
+TimeoutStartSec=200
 ExecStart=%h/.local/bin/lockedin scan

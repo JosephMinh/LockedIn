@@ -54,6 +54,7 @@ SH
   export LOCKEDIN_TEST_DISCORD_LOG=$DISCORD_LOG
   export PATH=$FIXTURE/bin:$PATH
   printf 'discord_sender=%s\n' "$FIXTURE/bin/discord-sender" > "$LOCKEDIN_CONFIG"
+  chmod 600 "$LOCKEDIN_CONFIG"
   "$LOCKEDIN" owner init >/dev/null
   NEXT_REQUEST=11111111-1111-1111-1111-111111111111
 }

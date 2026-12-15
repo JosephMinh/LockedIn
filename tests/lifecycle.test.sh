@@ -7,11 +7,16 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 new_fixture lifecycle
 
+# With nothing enrolled, the cheap scheduler check proves nothing is needed.
+if "$LOCKEDIN" needed; then fail 'needed reported supervision with no enrollments'; fi
+
 # --- owner and ledger -------------------------------------------------------
 [ "$(stat -c %a "$LOCKEDIN_STATE")" = 700 ] || fail 'state directory is not owner-only'
 [ "$(stat -c %a "$LOCKEDIN_STATE/owner")" = 600 ] || fail 'owner token is not private'
 add_task one
 enroll one
+set_time "$FM_TEST_EPOCH"; settle
+"$LOCKEDIN" needed || fail 'needed did not ask for supervision while a commitment is live'
 [ "$(stat -c %a "$LEDGER")" = 600 ] || fail 'ledger is not private'
 [ "$(stat -c %a "$LOCKEDIN_DATA")" = 700 ] || fail 'data directory is not owner-only'
 grep -Fq '<!-- lockedin-enroll:v1' "$LEDGER" || fail 'enrollment record missing'
@@ -74,11 +79,41 @@ SH
 chmod +x "$FIXTURE/bin/notify"
 export LOCKEDIN_TEST_NOTIFY_LOG=$FIXTURE/notify.log
 printf 'discord_sender=%s\nnotify_command=%s\n' "$FIXTURE/bin/discord-sender" "$FIXTURE/bin/notify" > "$LOCKEDIN_CONFIG"
+chmod 600 "$LOCKEDIN_CONFIG"
 "$LOCKEDIN" dispatch || fail 'dispatch failed'
 grep -F 'lockedin review due: task=' "$FIXTURE/notify.log" >/dev/null || fail 'notify_command did not receive the payload'
 [ ! -s "$QUEUE" ] || fail 'dispatch did not acknowledge delivered rows'
 id=$(printf '%s\n' "$payload" | sed -n 's/.*task=\([A-Za-z0-9._-]*\) .*/\1/p')
 fp=${key#lockedin-review:}
 grep -F "$fp" "$LOCKEDIN_STATE/acks/$id" >/dev/null || fail 'ack did not record the owner receipt'
+
+# --- CLI argument validation and config privacy ----------------------------
+if "$LOCKEDIN" audit --bogus >/dev/null 2>&1; then fail 'audit accepted an unknown argument'; fi
+if "$LOCKEDIN" audit --scheduled extra >/dev/null 2>&1; then fail 'audit accepted an extra argument'; fi
+if "$LOCKEDIN" notifications --bogus >/dev/null 2>&1; then fail 'notifications accepted an unknown argument'; fi
+"$LOCKEDIN" notifications --json >/dev/null || fail 'valid notifications flags were rejected'
+"$LOCKEDIN" audit --scheduled >/dev/null || fail 'audit --scheduled failed'
+cp "$LOCKEDIN_CONFIG" "$FIXTURE/insecure.conf"
+chmod 644 "$FIXTURE/insecure.conf"
+if LOCKEDIN_CONFIG=$FIXTURE/insecure.conf "$LOCKEDIN" paths >/dev/null 2>&1; then
+  fail 'a world-readable config was accepted'
+fi
+
+# A fresh home must not wait for the queue lock, and a dead owner is reclaimed.
+start=$SECONDS
+"$LOCKEDIN" ack no-such-key || fail 'ack on a fresh home failed'
+[ $((SECONDS - start)) -le 2 ] || fail 'ack on a fresh home waited for the lock timeout'
+mkdir -p "$LOCKEDIN_STATE/notifications.lock"
+( exit 0 ) & dead=$!; wait "$dead" || true
+printf '%s\n' "$dead" > "$LOCKEDIN_STATE/notifications.lock/pid"
+touch -d '10 minutes ago' "$LOCKEDIN_STATE/notifications.lock"
+start=$SECONDS
+"$LOCKEDIN" ack no-such-key || fail 'ack did not reclaim a dead owner lock'
+[ $((SECONDS - start)) -le 2 ] || fail 'dead-owner reclaim waited for the lock timeout'
+
+# Once every enrolled task is done, the marker proves nothing is active.
+for f in "$TASKS"/*.task; do sed -i 's/^state: .*/state: done/' "$f"; done
+set_time $((t + 1000)); scan
+if "$LOCKEDIN" needed; then fail 'needed kept reporting supervision after every commitment was done'; fi
 
 pass 'owner-gated ledger, cadence reset, and notification dispatch'
