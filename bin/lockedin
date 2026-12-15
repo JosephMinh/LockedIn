@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# LockedIn: standalone commitment reminder, back-off, and weekly audit tool.
+# Run `lockedin help` for the command list. See docs/interface.md for the
+# task-source protocol, state layout, and ledger format.
+set -eu
+export LC_ALL=C
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+SELF=$SELF_DIR/$(basename "${BASH_SOURCE[0]}")
+LIB_DIR=$(cd "$SELF_DIR/../lib" && pwd)
+
+. "$LIB_DIR/lockedin-common.sh"
+lk_load_config
+. "$LIB_DIR/lockedin-lock.sh"
+. "$LIB_DIR/lockedin-queue.sh"
+. "$LIB_DIR/lockedin-ledger.sh"
+. "$LIB_DIR/lockedin-source.sh"
+. "$LIB_DIR/lockedin-reminder.sh"
+. "$LIB_DIR/lockedin-scan.sh"
+. "$LIB_DIR/lockedin-audit.sh"
+. "$LIB_DIR/lockedin-intake.sh"
+
+usage() {
+  cat <<'EOF'
+usage: lockedin <command> [args]
+
+Review and reminders
+  scan                       one bounded review pass; queue due reminders
+  needed                     exit 0 when supervision is needed, 1 when not
+  ready                      print ordered next work
+  notifications [--kind K] [--json]
+                             list pending notification rows
+  ack <key>                  acknowledge a key (records review receipts)
+  dispatch                   deliver rows through notify_command, then ack
+  record-ack <id> <fp>       record an owner acknowledgement receipt
+  report-failure <status>    record a failed scan episode
+  audit [--scheduled]        summarize the week, prune logs, file findings
+
+Enrollment
+  owner init                 create the owner token
+  owner show                 print the owner token file path
+  accept <id> <request> <digest>
+                             record a one-shot intake acceptance
+  enroll <id> <request> [digest]
+                             consume the acceptance and enroll the task
+  cancel <id> <request>      cancel the current enrollment binding
+  revoke                     read an exact acceptance tuple on stdin and drop it
+  enrollments [--all]        list active (or every historical) enrollment
+
+Housekeeping
+  init                       create private state/data directories
+  paths                      print resolved locations
+  status                     print a short state summary
+  version                    print the version
+EOF
+}
+
+lk_print_paths() {
+  printf 'home=%s\nstate=%s\ndata=%s\nconfig=%s\ntasks=%s\nledger=%s\nqueue=%s\n' \
+    "$LOCKEDIN_HOME" "$LK_STATE" "$LK_DATA" "$LK_CONFIG_FILE" "$LOCKEDIN_TASKS" "$LK_LEDGER" "$LK_QUEUE"
+}
+
+lk_status() {
+  local ids='' queued=0 last=''
+  ids=$(lk_enrolled_ids 2>/dev/null || true)
+  [ ! -f "$LK_QUEUE" ] || queued=$(lk_queue_rows | grep -c . || true)
+  [ ! -f "$LK_DECISION_LOG" ] || last=$(tail -1 "$LK_DECISION_LOG" 2>/dev/null || true)
+  printf 'home=%s\nenrolled=%s\nqueued=%s\n' "$LOCKEDIN_HOME" "$(printf '%s\n' "$ids" | grep -c . || true)" "$queued"
+  [ -z "$last" ] || printf 'last_decision=%s\n' "$last"
+  [ ! -f "$LK_FAILURE_MARKER" ] || printf 'scan_failing=%s\n' "$(head -1 "$LK_FAILURE_MARKER" 2>/dev/null || true)"
+}
+
+lk_print_notifications() {
+  local kind='' json=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --kind)
+        [ "$#" -ge 2 ] || { printf 'lockedin: --kind needs a value\n' >&2; return 2; }
+        kind=$2; shift 2 ;;
+      --json) json=1; shift ;;
+      *) printf 'lockedin: unknown notifications argument: %s\n' "$1" >&2; return 2 ;;
+    esac
+  done
+  if [ "$json" -eq 1 ]; then
+    lk_queue_rows "$kind" | awk -F '\t' '{
+      gsub(/\\/, "\\\\", $5); gsub(/"/, "\\\"", $5);
+      printf "{\"epoch\":%s,\"seq\":%s,\"kind\":\"%s\",\"key\":\"%s\",\"payload\":\"%s\"}\n", $1, $2, $3, $4, $5
+    }'
+  else
+    lk_queue_rows "$kind"
+  fi
+}
+
+lk_dispatch() {
+  local command rows status=0 epoch seq kind key payload
+  command=$(lk_setting notify_command '')
+  [ -n "$command" ] || { printf 'lockedin: notify_command is not configured\n' >&2; return 2; }
+  local -a parts
+  read -r -a parts <<< "$command"
+  rows=$(lk_queue_rows)
+  while IFS=$'\t' read -r epoch seq kind key payload; do
+    [ -n "$kind" ] || continue
+    if printf '%s\n' "$payload" | LOCKEDIN_NOTIFICATION_EPOCH=$epoch LOCKEDIN_NOTIFICATION_SEQ=$seq \
+        LOCKEDIN_NOTIFICATION_KIND=$kind LOCKEDIN_NOTIFICATION_KEY=$key \
+        LOCKEDIN_NOTIFICATION_PAYLOAD=$payload \
+        "${parts[@]}"; then
+      lk_ack_key "$key" || status=2
+    else
+      status=1
+    fi
+  done <<< "$rows"
+  return "$status"
+}
+
+lk_scan_command() {
+  local rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 180 "$SELF" scan-work || rc=$?
+  else
+    "$SELF" scan-work || rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then
+    lk_clear_failure || rc=2
+  else
+    # The failure episode is once-only via the marker; never mask the scan's
+    # own status with the reporting status.
+    lk_report_failure "$rc" || true
+  fi
+  return "$rc"
+}
+
+subcommand=${1:-}
+[ "$#" -eq 0 ] || shift
+case "$subcommand" in
+  scan) lk_scan_command ;;
+  scan-work) lk_scan ;;
+  needed) lk_needed ;;
+  ready) lk_ready ;;
+  audit) { [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --scheduled ]; }; } || exit 2; lk_run_audit ;;
+  report-failure) [ "$#" -eq 1 ] || exit 2; lk_report_failure "$1" ;;
+  record-ack) [ "$#" -eq 2 ] || exit 2; lk_record_ack "$1" "$2" ;;
+  notifications) lk_print_notifications "$@" ;;
+  ack) [ "$#" -eq 1 ] || exit 2; lk_ack_key "$1" ;;
+  dispatch) lk_dispatch ;;
+  owner)
+    case "${1:-}" in
+      init) lk_owner_init ;;
+      show) printf '%s\n' "$LK_OWNER" ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  accept) [ "$#" -eq 3 ] || exit 2; lk_accept "$1" "$2" "$3" ;;
+  enroll) { [ "$#" -eq 2 ] || [ "$#" -eq 3 ]; } || exit 2; lk_enroll "$1" "$2" "${3:-}" ;;
+  cancel) [ "$#" -eq 2 ] || exit 2; lk_cancel "$1" "$2" ;;
+  revoke) [ "$#" -eq 0 ] || exit 2; lk_revoke ;;
+  enrollments)
+    case "${1:-}" in
+      '') lk_enrolled_ids ;;
+      --all) lk_enrolled_ids all ;;
+      *) exit 2 ;;
+    esac
+    ;;
+  init)
+    lk_ensure_private_dir "$LK_STATE" && lk_ensure_private_dir "$LK_DATA" && lk_owner_init >/dev/null
+    lk_print_paths
+    ;;
+  paths) lk_print_paths ;;
+  status) lk_status ;;
+  version) printf 'lockedin %s\n' "${LOCKEDIN_VERSION:-0.1.0}" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Optional firstmate activity probe.
+#
+#   lockedin-activity active <id>
+#
+# Exit 0 only when firstmate's crew-state tool reports positive evidence that the
+# worker is running (source run-step or pane). Anything else is not active.
+set -eu
+op=${1:-}
+id=${2:-}
+[ "$op" = active ] && [ -n "$id" ] || exit 1
+: "${FIRSTMATE_HOME:?set FIRSTMATE_HOME to the firstmate checkout}"
+crew=${FIRSTMATE_CREW_STATE:-$FIRSTMATE_HOME/bin/fm-crew-state.sh}
+[ -x "$crew" ] || exit 1
+line=$("$crew" "$id" 2>/dev/null) || exit 1
+case "$line" in state:*) ;; *) exit 1 ;; esac
+state=${line#state: }; state=${state%% *}
+[ "$state" = working ] || exit 1
+source=${line#*source: }; source=${source%% *}
+case "$source" in run-step|pane) exit 0 ;; *) exit 1 ;; esac

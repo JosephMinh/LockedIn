@@ -1,0 +1,6 @@
+[Unit]
+Description=LockedIn weekly commitment audit
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/lockedin audit --scheduled

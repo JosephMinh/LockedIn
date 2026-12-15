@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Optional firstmate delivery probe: digest of inbox messages naming <id> after
+# the last reminder. Mirrors the core's outbox probe for firstmate's inbox layout.
+#
+#   lockedin-delivery delivery <id> <last-reminder-epoch>
+set -eu
+op=${1:-}
+id=${2:-}
+last=${3:-0}
+[ "$op" = delivery ] && [ -n "$id" ] || exit 1
+: "${FIRSTMATE_HOME:?set FIRSTMATE_HOME to the firstmate checkout}"
+STATE=${FIRSTMATE_STATE:-$FIRSTMATE_HOME/state}
+lines=''
+for f in "$STATE"/*.inbox/*.msg "$STATE"/*.inbox/handled/*.msg; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  at=$(sed -n 's/^at=//p' "$f" | head -1 || true)
+  [ -n "$at" ] || continue
+  at_epoch=$(date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$at" +%s 2>/dev/null || date -u -d "$at" +%s 2>/dev/null || true)
+  [ -n "$at_epoch" ] || continue
+  [ "$at_epoch" -gt "$last" ] || continue
+  # A boundary-aware token match, without trusting free-text bodies as evidence.
+  printf '%s\n' "$(cat "$f")" | grep -Eq "(^|[^A-Za-z0-9._-])$id([^A-Za-z0-9._-]|$)" || continue
+  digest=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1 || true)
+  lines="${lines}${f#"$STATE"/}|$at_epoch|$digest"$'\n'
+done
+[ -n "$lines" ] || { printf -- '-\n'; exit 0; }
+printf '%s' "$lines" | sort -u | sha256sum | cut -d' ' -f1
