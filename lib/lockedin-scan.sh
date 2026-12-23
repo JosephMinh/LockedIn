@@ -68,6 +68,13 @@ lk_remove_review_rows_locked() {  # <task-id>
   lk_queue_remove_task_locked "$1"
 }
 
+lk_retire_review() {  # <task-id>: a done or vanished native row keeps no pending review
+  lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
+  lk_remove_review_rows_locked "$1" || { lk_lock_release "$LK_QUEUE_LOCK"; return 1; }
+  lk_lock_release "$LK_QUEUE_LOCK"
+  lk_forget_cadence "$1"
+}
+
 lk_set_observation() {  # <id> <receipt>; uses/updates $observations
   local id=$1 receipt=$2 line retained=''
   while IFS= read -r line; do
@@ -81,7 +88,7 @@ lk_scan() {
   local ids id row priority fingerprint snapshot key payload observations='' previous='' receipt pending='' rank now scan_ids historical_ids
   local previous_receipt acknowledged_at needs_followup due_scan=0 marker_mtime receipt_id receipt_fingerprint
   local eligible created due blocked_by blocker blockers='' count candidate remaining='' state held blocked marker_age_value due_at active_native=0 native_read_failure=0
-  local cursor='' progress_snapshot progress_cursor progress_active progress_failure progress_ids progress_extra progress_tmp ids_digest processed=0 partial=0 skipping=0
+  local cursor='' progress_snapshot progress_cursor progress_active progress_failure progress_ids progress_extra progress_tmp ids_digest processed=0 partial=0 skipping=0 row_status=0
   local repo_head artifacts_snapshot action_snapshot spawn_snapshot prev_interval next_interval tier evidence
   local struct_changed anchor_base interval_for_due decision_iso day still_seconds cap_flag fired_flag base_dir row_tmp decision_next
   lk_ensure_private_dir "$LK_STATE" || return 1
@@ -156,19 +163,18 @@ lk_scan() {
     processed=$((processed + 1))
     cursor=$id
     row_tmp=$(mktemp "$LK_STATE/.review-row.XXXXXX") || return 1
-    if lk_review_row "$id" > "$row_tmp"; then
+    row_status=0
+    lk_review_row "$id" > "$row_tmp" || row_status=$?
+    if [ "$row_status" -eq 0 ]; then
       row=$(cat "$row_tmp")
-      rm -f "$row_tmp"
-    else
-      local row_status=$?
-      rm -f "$row_tmp"
-      if [ "$row_status" -eq 4 ]; then
-        lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
-        lk_remove_review_rows_locked "$id" || { lk_lock_release "$LK_QUEUE_LOCK"; return 1; }
-        lk_lock_release "$LK_QUEUE_LOCK"
-        lk_forget_cadence "$id" || return 1
-        continue
-      fi
+    fi
+    rm -f "$row_tmp"
+    if [ "$row_status" -eq 3 ] || [ "$row_status" -eq 4 ]; then
+      lk_set_observation "$id" ''
+      lk_retire_review "$id" || return 1
+      continue
+    fi
+    if [ "$row_status" -ne 0 ]; then
       active_native=1
       native_read_failure=1
       continue
@@ -394,7 +400,9 @@ lk_ready() {
     [ -n "$id" ] || continue
     row=$(lk_review_row "$id"); status=$?
     if [ "$status" -ne 0 ]; then
-      if [ "$status" -eq 4 ]; then continue; fi
+      # Done (4) and vanished (3) rows are retired, not uncertain: they can
+      # never be read again. A genuine read failure (2) stays unknown.
+      case "$status" in 3|4) continue ;; esac
       uncertain="${uncertain:+$uncertain$'\n'}task=$id native evidence unavailable; investigate without acting"
       continue
     fi
