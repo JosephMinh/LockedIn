@@ -39,18 +39,20 @@ lk_marker_matches() {  # <snapshot>
 # <eligible>\t<priority>\t<fingerprint>\t<created>\t<due>\t<blocked_by>\t<state>\t<held>\t<blocked>
 # Returns 2 when the task source cannot be read, 4 when the task is done.
 lk_review_row() {  # <id>
-  local id=$1 state held blocked priority created blocked_by due now eligible=0 fingerprint=- status
+  local id=$1 state held blocked priority created blocked_by due eligible=0 fingerprint=- status
   lk_task_show "$id" || return $?
   state=$LK_TASK_STATE held=$LK_TASK_HELD blocked=$LK_TASK_BLOCKED priority=$LK_TASK_PRIORITY
   created=$LK_TASK_CREATED blocked_by=$LK_TASK_BLOCKED_BY
   [ "$state" != "done" ] || return 4
   due=$(lk_task_deadline)
-  now=$(date +%s)
   if [ "$state" != held ] && [ "$held" = no ] && [ "$blocked" = no ]; then
     case "$state" in queued|in_flight) eligible=1 ;; esac
   fi
   if [ "$eligible" -eq 1 ]; then
-    fingerprint=$(lk_hash_sha256 "$id|$state|$held|$blocked|$blocked_by|$priority|$created|$due|$([ "$due" -le "$((now + 86400))" ] && printf urgent || true)" | cut -c1-32) || return 2
+    # The key covers only durable native structure. Urgency is derived from the
+    # wall clock and stays a ranking input ($due sorts pending work); it must
+    # never change the reminder key on its own.
+    fingerprint=$(lk_hash_sha256 "$id|$state|$held|$blocked|$blocked_by|$priority|$created|$due" | cut -c1-32) || return 2
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$eligible" "$priority" "$fingerprint" "$created" "$due" "$blocked_by" "$state" "$held" "$blocked"
