@@ -37,7 +37,8 @@ lk_marker_matches() {  # <snapshot>
 }
 
 # <eligible>\t<priority>\t<fingerprint>\t<created>\t<due>\t<blocked_by>\t<state>\t<held>\t<blocked>
-# Returns 2 when the task source cannot be read, 4 when the task is done.
+# Returns 2 when the task source cannot be read, 3 when the native row
+# vanished, 4 when the task is done.
 lk_review_row() {  # <id>
   local id=$1 state held blocked priority created blocked_by due eligible=0 fingerprint=- status
   lk_task_show "$id" || return $?

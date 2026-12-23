@@ -58,7 +58,9 @@ body: "Owner: me\nFinish line: ...\nNext action: ..."
   also be unquoted.
 - A task is **eligible** when its state is `queued` or `in_flight`, it is not
   held, and it is not blocked.
-- `done` retires the commitment and deletes its cadence state.
+- `done`, or a native row that no longer exists, retires the commitment and
+  deletes its cadence state and pending review rows. A genuine read failure is
+  still a failure.
 
 The body is read for declarations only:
 
