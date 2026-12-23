@@ -33,7 +33,7 @@ Review and reminders
   dispatch                   deliver rows through notify_command, then ack
   record-ack <id> <fp>       record an owner acknowledgement receipt
   report-failure <status>    record a failed scan episode
-  audit [--scheduled]        summarize the week, prune logs, file findings
+  audit                      summarize the week, prune logs, file findings
 
 Enrollment
   owner init                 create the owner token
@@ -135,7 +135,7 @@ case "$subcommand" in
   scan-work) lk_scan ;;
   needed) lk_needed ;;
   ready) lk_ready ;;
-  audit) { [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --scheduled ]; }; } || exit 2; lk_run_audit ;;
+  audit) [ "$#" -eq 0 ] || exit 2; lk_run_audit ;;
   report-failure) [ "$#" -eq 1 ] || exit 2; lk_report_failure "$1" ;;
   record-ack) [ "$#" -eq 2 ] || exit 2; lk_record_ack "$1" "$2" ;;
   notifications) lk_print_notifications "$@" ;;

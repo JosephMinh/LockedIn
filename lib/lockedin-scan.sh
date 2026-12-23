@@ -37,20 +37,23 @@ lk_marker_matches() {  # <snapshot>
 }
 
 # <eligible>\t<priority>\t<fingerprint>\t<created>\t<due>\t<blocked_by>\t<state>\t<held>\t<blocked>
-# Returns 2 when the task source cannot be read, 4 when the task is done.
+# Returns 2 when the task source cannot be read, 3 when the native row
+# vanished, 4 when the task is done.
 lk_review_row() {  # <id>
-  local id=$1 state held blocked priority created blocked_by due now eligible=0 fingerprint=- status
+  local id=$1 state held blocked priority created blocked_by due eligible=0 fingerprint=- status
   lk_task_show "$id" || return $?
   state=$LK_TASK_STATE held=$LK_TASK_HELD blocked=$LK_TASK_BLOCKED priority=$LK_TASK_PRIORITY
   created=$LK_TASK_CREATED blocked_by=$LK_TASK_BLOCKED_BY
   [ "$state" != "done" ] || return 4
   due=$(lk_task_deadline)
-  now=$(date +%s)
   if [ "$state" != held ] && [ "$held" = no ] && [ "$blocked" = no ]; then
     case "$state" in queued|in_flight) eligible=1 ;; esac
   fi
   if [ "$eligible" -eq 1 ]; then
-    fingerprint=$(lk_hash_sha256 "$id|$state|$held|$blocked|$blocked_by|$priority|$created|$due|$([ "$due" -le "$((now + 86400))" ] && printf urgent || true)" | cut -c1-32) || return 2
+    # The key covers only durable native structure. Urgency is derived from the
+    # wall clock and stays a ranking input ($due sorts pending work); it must
+    # never change the reminder key on its own.
+    fingerprint=$(lk_hash_sha256 "$id|$state|$held|$blocked|$blocked_by|$priority|$created|$due" | cut -c1-32) || return 2
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$eligible" "$priority" "$fingerprint" "$created" "$due" "$blocked_by" "$state" "$held" "$blocked"
@@ -66,6 +69,13 @@ lk_remove_review_rows_locked() {  # <task-id>
   lk_queue_remove_task_locked "$1"
 }
 
+lk_retire_review() {  # <task-id>: a done or vanished native row keeps no pending review
+  lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
+  lk_remove_review_rows_locked "$1" || { lk_lock_release "$LK_QUEUE_LOCK"; return 1; }
+  lk_lock_release "$LK_QUEUE_LOCK"
+  lk_forget_cadence "$1"
+}
+
 lk_set_observation() {  # <id> <receipt>; uses/updates $observations
   local id=$1 receipt=$2 line retained=''
   while IFS= read -r line; do
@@ -79,7 +89,7 @@ lk_scan() {
   local ids id row priority fingerprint snapshot key payload observations='' previous='' receipt pending='' rank now scan_ids historical_ids
   local previous_receipt acknowledged_at needs_followup due_scan=0 marker_mtime receipt_id receipt_fingerprint
   local eligible created due blocked_by blocker blockers='' count candidate remaining='' state held blocked marker_age_value due_at active_native=0 native_read_failure=0
-  local cursor='' progress_snapshot progress_cursor progress_active progress_failure progress_ids progress_extra progress_tmp ids_digest processed=0 partial=0 skipping=0
+  local cursor='' progress_snapshot progress_cursor progress_active progress_failure progress_ids progress_extra progress_tmp ids_digest processed=0 partial=0 skipping=0 row_status=0
   local repo_head artifacts_snapshot action_snapshot spawn_snapshot prev_interval next_interval tier evidence
   local struct_changed anchor_base interval_for_due decision_iso day still_seconds cap_flag fired_flag base_dir row_tmp decision_next
   lk_ensure_private_dir "$LK_STATE" || return 1
@@ -154,19 +164,18 @@ lk_scan() {
     processed=$((processed + 1))
     cursor=$id
     row_tmp=$(mktemp "$LK_STATE/.review-row.XXXXXX") || return 1
-    if lk_review_row "$id" > "$row_tmp"; then
+    row_status=0
+    lk_review_row "$id" > "$row_tmp" || row_status=$?
+    if [ "$row_status" -eq 0 ]; then
       row=$(cat "$row_tmp")
-      rm -f "$row_tmp"
-    else
-      local row_status=$?
-      rm -f "$row_tmp"
-      if [ "$row_status" -eq 4 ]; then
-        lk_lock_acquire "$LK_QUEUE_LOCK" || return 1
-        lk_remove_review_rows_locked "$id" || { lk_lock_release "$LK_QUEUE_LOCK"; return 1; }
-        lk_lock_release "$LK_QUEUE_LOCK"
-        lk_forget_cadence "$id" || return 1
-        continue
-      fi
+    fi
+    rm -f "$row_tmp"
+    if [ "$row_status" -eq 3 ] || [ "$row_status" -eq 4 ]; then
+      lk_set_observation "$id" ''
+      lk_retire_review "$id" || return 1
+      continue
+    fi
+    if [ "$row_status" -ne 0 ]; then
       active_native=1
       native_read_failure=1
       continue
@@ -386,13 +395,16 @@ lk_needed() {
 }
 
 lk_ready() {
-  local ids id row eligible priority fingerprint created due blocked_by blocker blockers='' rank count candidate pending='' fields state uncertain='' status
+  local ids id row eligible priority fingerprint created due blocked_by blocker blockers='' rank count candidate pending='' fields state uncertain='' row_status=0 deadline_display
   ids=$(lk_enrolled_ids) || return $?
   while IFS= read -r id; do
     [ -n "$id" ] || continue
-    row=$(lk_review_row "$id"); status=$?
-    if [ "$status" -ne 0 ]; then
-      if [ "$status" -eq 4 ]; then continue; fi
+    row_status=0
+    row=$(lk_review_row "$id") || row_status=$?
+    if [ "$row_status" -ne 0 ]; then
+      # Done (4) and vanished (3) rows are retired, not uncertain: they can
+      # never be read again. A genuine read failure (2) stays unknown.
+      case "$row_status" in 3|4) continue ;; esac
       uncertain="${uncertain:+$uncertain$'\n'}task=$id native evidence unavailable; investigate without acting"
       continue
     fi
@@ -414,7 +426,10 @@ lk_ready() {
     printf 'LOCKEDIN NEXT WORK (current task evidence; choose from this order, not notification FIFO; inspect current activity before action):\n'
     while IFS=$'\t' read -r rank due count created id priority; do
       if lk_task_show "$id" && fields=$(lk_task_fields); then
-        printf 'task=%s priority=%s created=%s deadline=%s\n%s\n' "$id" "$priority" "$created" "$([ "$due" = 9999999999 ] && printf none || printf '%s' "$due")" "$fields"
+        # The epoch is only the ordering key; people read the UTC deadline.
+        deadline_display=none
+        [ "$due" = 9999999999 ] || deadline_display=$(lk_epoch_iso "$due")
+        printf 'task=%s priority=%s created=%s deadline=%s\n%s\n' "$id" "$priority" "$created" "$deadline_display" "$fields"
       else
         case $? in
           3) printf 'task=%s needs native Owner, Finish line, Next action clarification before continuation\n' "$id" ;;

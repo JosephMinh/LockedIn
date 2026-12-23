@@ -55,6 +55,41 @@ printf 'in_flight\n' > "$LOCKEDIN_TEST_STATE"
 touch -d "@$((FM_TEST_EPOCH - 1000))" "$MARKER"
 "$LOCKEDIN" needed || fail 'a stale marker proved nothing to do'
 
+# A vanished native row is retired in both scan and ready; only a genuine
+# read failure (driven below) stays a failure.
+export LOCKEDIN_TEST_GONE=$FIXTURE/gone
+cat > "$FIXTURE/bin/source" <<'SH'
+#!/usr/bin/env bash
+[ "${1:-}" = show ] || exit 2
+case "${2:-}" in
+  cmd-1|cmd-2)
+    state=$(cat "$LOCKEDIN_TEST_STATE" 2>/dev/null || printf in_flight)
+    printf 'id: %s\nstate: %s\nheld: no\nblocked: no\npriority: 2\n' "$2" "$state"
+    printf 'created: 2026-01-02\nblocked_by: none\nrepo: -\nactive: no\n'
+    printf 'body: "Owner: Test\\nFinish line: Deliver\\nNext action: Continue"\n'
+    ;;
+  gone)
+    [ ! -e "$LOCKEDIN_TEST_GONE" ] || exit 3
+    printf 'id: gone\nstate: queued\nheld: no\nblocked: no\npriority: 1\n'
+    printf 'created: 2026-01-03\nblocked_by: none\nrepo: -\nactive: no\n'
+    printf 'body: "Owner: Test\\nFinish line: Deliver\\nNext action: Continue"\n'
+    ;;
+  *) exit 3 ;;
+esac
+SH
+chmod +x "$FIXTURE/bin/source"
+enroll gone 99999999-9999-9999-9999-999999999999
+set_time $((FM_TEST_EPOCH + 3000)); scan
+grep -F 'task=gone ' "$QUEUE" >/dev/null || fail 'vanished scenario did not queue a baseline reminder'
+[ -f "$REMINDERS/gone.state" ] || fail 'vanished scenario did not write cadence state'
+: > "$LOCKEDIN_TEST_GONE"
+rm -f "$MARKER"
+scan
+grep -Fxq 'native_failure=0' "$MARKER" || fail 'a vanished row was recorded as a native read failure'
+! awk -F '\t' '$3 == "reminder" && index($5, "task=gone ") == 1' "$QUEUE" | grep -q . || fail 'a vanished row kept its pending reminder'
+[ ! -e "$REMINDERS/gone.state" ] || fail 'a vanished row kept its cadence state'
+! "$LOCKEDIN" ready | grep -F 'task=gone ' >/dev/null || fail 'ready reported a vanished row'
+
 # A source that cannot answer is a hard read failure, not a silent retirement.
 cat > "$FIXTURE/bin/source" <<'SH'
 #!/usr/bin/env bash

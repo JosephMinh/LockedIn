@@ -86,7 +86,7 @@ delivered.
 
 ## Scheduling
 
-Run `scan` every minute and `audit --scheduled` weekly. A scan is bounded to 180
+Run `scan` every minute and `audit` weekly. A scan is bounded to 180
 seconds (the example systemd unit sets `TimeoutStartSec=200`) and processes at most
 `scan_batch` (default 16) enrolled tasks per pass, resuming from a cursor, so a
 large ledger cannot wedge a scheduler. A nonzero scan records one failure

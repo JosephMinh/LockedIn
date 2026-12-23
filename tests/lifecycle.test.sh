@@ -60,11 +60,12 @@ set_time $((t + 200)); scan
 [ ! -e "$REMINDERS/holdme.state" ] || fail 'a completed commitment kept its cycle state'
 
 # --- notification interface ------------------------------------------------
-add_task notifyme
+add_task notifyme no $'Owner: Test\nFinish line: Deliver with evidence\nNext action: Continue authorized work\nDeadline: 2026-02-03T04:05:06Z'
 enroll notifyme 66666666-6666-6666-6666-666666666666
 t=$((t + 400)); set_time "$t"; scan
 row=$(awk -F '\t' '$3 == "reminder" { print; exit }' "$QUEUE")
 [ -n "$row" ] || fail 'scan did not queue a reminder row'
+assert_contains "$("$LOCKEDIN" ready)" 'deadline=2026-02-03T04:05:06Z' 'ready did not render the deadline as readable UTC time'
 IFS=$'\t' read -r _ _ kind key payload <<< "$row"
 [ "$kind" = reminder ] || fail 'queued row has the wrong kind'
 assert_contains "$payload" 'lockedin review due: task=' 'queued payload is not generic'
@@ -89,10 +90,10 @@ grep -F "$fp" "$LOCKEDIN_STATE/acks/$id" >/dev/null || fail 'ack did not record 
 
 # --- CLI argument validation and config privacy ----------------------------
 if "$LOCKEDIN" audit --bogus >/dev/null 2>&1; then fail 'audit accepted an unknown argument'; fi
-if "$LOCKEDIN" audit --scheduled extra >/dev/null 2>&1; then fail 'audit accepted an extra argument'; fi
+if "$LOCKEDIN" audit --scheduled >/dev/null 2>&1; then fail 'audit accepted the removed --scheduled flag'; fi
 if "$LOCKEDIN" notifications --bogus >/dev/null 2>&1; then fail 'notifications accepted an unknown argument'; fi
 "$LOCKEDIN" notifications --json >/dev/null || fail 'valid notifications flags were rejected'
-"$LOCKEDIN" audit --scheduled >/dev/null || fail 'audit --scheduled failed'
+"$LOCKEDIN" audit >/dev/null || fail 'audit failed'
 cp "$LOCKEDIN_CONFIG" "$FIXTURE/insecure.conf"
 chmod 644 "$FIXTURE/insecure.conf"
 if LOCKEDIN_CONFIG=$FIXTURE/insecure.conf "$LOCKEDIN" paths >/dev/null 2>&1; then

@@ -138,4 +138,24 @@ git -C "$FIXTURE/repo" commit -q --allow-empty -m two
 settle
 expect_decision strong 'tier=strong evidence=repo_head previous=900 next=300 fired=0' 'repo HEAD change was not strong evidence'
 
+# --- a deadline crossing the 24-hour boundary is wall-clock, not evidence ---
+# The urgency bit used to be hashed into the reminder key, so the key changed
+# with no native edit and the pending-row refresh re-fired and tripled the
+# cycle. Only the deadline's proximity to the clock changes here.
+deadline_at=$(( (FM_TEST_EPOCH + 1000000) / 86400 * 86400 ))
+deadline_text=$(/usr/bin/date -u -d "@$deadline_at" +%Y-%m-%dT%H:%M:%SZ)
+add_task deadline no "$(printf 'Owner: Test\nFinish line: Deliver with evidence\nNext action: Continue authorized work\nDeadline: %s' "$deadline_text")"
+enroll deadline
+d=$((deadline_at - 86400 - 100))
+set_time "$d"; scan
+deadline_key=$(awk -F '\t' '$3 == "reminder" && $5 ~ /^lockedin review due: task=deadline / { print $4 }' "$QUEUE")
+[ -n "$deadline_key" ] || fail 'deadline baseline did not queue a reminder'
+grep -Fxq 'cycle_interval=300' "$REMINDERS/deadline.state" || fail 'deadline baseline did not start at 300 seconds'
+rm -f "$MARKER"
+set_time $((d + 101)); scan
+[ "$(awk -F '\t' '$3 == "reminder" && $5 ~ /^lockedin review due: task=deadline / { print $4 }' "$QUEUE")" = "$deadline_key" ] \
+  || fail 'crossing the 24-hour deadline boundary changed the reminder key'
+grep -Fxq 'cycle_interval=300' "$REMINDERS/deadline.state" || fail 'crossing the 24-hour deadline boundary tripled the cycle'
+! grep -q '^actionable: .*task=deadline ' "$FIXTURE/scan" || fail 'crossing the 24-hour deadline boundary re-fired the reminder'
+
 pass 'evidence-driven reminder back-off, weak-activity immunity, cap notice'
