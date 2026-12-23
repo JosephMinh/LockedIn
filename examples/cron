@@ -4,4 +4,4 @@
 # Optional: deliver queued reminders through notify_command.
 * * * * * /home/me/.local/bin/lockedin dispatch >/dev/null 2>&1
 # Weekly audit (prunes logs and files findings).
-15 4 * * 1 /home/me/.local/bin/lockedin audit --scheduled >/dev/null 2>&1
+15 4 * * 1 /home/me/.local/bin/lockedin audit >/dev/null 2>&1

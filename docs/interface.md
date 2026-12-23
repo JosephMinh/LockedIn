@@ -21,7 +21,7 @@ lockedin <command> [args]
 | `dispatch` | 0 delivered, 1 delivery failed, 2 not configured | run `notify_command`, ack successes |
 | `record-ack <id> <fp>` | 0, 2 invalid | write an owner receipt manually |
 | `report-failure <status>` | 0, 2 invalid | record a failed scan episode once |
-| `audit [--scheduled]` | 0 clean, 1 finding delivery failed, 2 bad argument | weekly summary and pruning |
+| `audit` | 0 clean, 1 finding delivery failed, 2 bad argument | weekly summary and pruning |
 | `owner init` | 0 | create the owner token if absent |
 | `owner show` | 0 | print the owner token path |
 | `accept <id> <request> <digest>` | 0, 3 refused | record a one-shot acceptance |

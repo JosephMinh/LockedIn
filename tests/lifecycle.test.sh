@@ -90,10 +90,10 @@ grep -F "$fp" "$LOCKEDIN_STATE/acks/$id" >/dev/null || fail 'ack did not record 
 
 # --- CLI argument validation and config privacy ----------------------------
 if "$LOCKEDIN" audit --bogus >/dev/null 2>&1; then fail 'audit accepted an unknown argument'; fi
-if "$LOCKEDIN" audit --scheduled extra >/dev/null 2>&1; then fail 'audit accepted an extra argument'; fi
+if "$LOCKEDIN" audit --scheduled >/dev/null 2>&1; then fail 'audit accepted the removed --scheduled flag'; fi
 if "$LOCKEDIN" notifications --bogus >/dev/null 2>&1; then fail 'notifications accepted an unknown argument'; fi
 "$LOCKEDIN" notifications --json >/dev/null || fail 'valid notifications flags were rejected'
-"$LOCKEDIN" audit --scheduled >/dev/null || fail 'audit --scheduled failed'
+"$LOCKEDIN" audit >/dev/null || fail 'audit failed'
 cp "$LOCKEDIN_CONFIG" "$FIXTURE/insecure.conf"
 chmod 644 "$FIXTURE/insecure.conf"
 if LOCKEDIN_CONFIG=$FIXTURE/insecure.conf "$LOCKEDIN" paths >/dev/null 2>&1; then
