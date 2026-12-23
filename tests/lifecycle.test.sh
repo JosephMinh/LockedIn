@@ -60,11 +60,12 @@ set_time $((t + 200)); scan
 [ ! -e "$REMINDERS/holdme.state" ] || fail 'a completed commitment kept its cycle state'
 
 # --- notification interface ------------------------------------------------
-add_task notifyme
+add_task notifyme no $'Owner: Test\nFinish line: Deliver with evidence\nNext action: Continue authorized work\nDeadline: 2026-02-03T04:05:06Z'
 enroll notifyme 66666666-6666-6666-6666-666666666666
 t=$((t + 400)); set_time "$t"; scan
 row=$(awk -F '\t' '$3 == "reminder" { print; exit }' "$QUEUE")
 [ -n "$row" ] || fail 'scan did not queue a reminder row'
+assert_contains "$("$LOCKEDIN" ready)" 'deadline=2026-02-03T04:05:06Z' 'ready did not render the deadline as readable UTC time'
 IFS=$'\t' read -r _ _ kind key payload <<< "$row"
 [ "$kind" = reminder ] || fail 'queued row has the wrong kind'
 assert_contains "$payload" 'lockedin review due: task=' 'queued payload is not generic'

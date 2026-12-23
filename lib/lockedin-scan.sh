@@ -394,15 +394,16 @@ lk_needed() {
 }
 
 lk_ready() {
-  local ids id row eligible priority fingerprint created due blocked_by blocker blockers='' rank count candidate pending='' fields state uncertain='' status
+  local ids id row eligible priority fingerprint created due blocked_by blocker blockers='' rank count candidate pending='' fields state uncertain='' row_status=0 deadline_display
   ids=$(lk_enrolled_ids) || return $?
   while IFS= read -r id; do
     [ -n "$id" ] || continue
-    row=$(lk_review_row "$id"); status=$?
-    if [ "$status" -ne 0 ]; then
+    row_status=0
+    row=$(lk_review_row "$id") || row_status=$?
+    if [ "$row_status" -ne 0 ]; then
       # Done (4) and vanished (3) rows are retired, not uncertain: they can
       # never be read again. A genuine read failure (2) stays unknown.
-      case "$status" in 3|4) continue ;; esac
+      case "$row_status" in 3|4) continue ;; esac
       uncertain="${uncertain:+$uncertain$'\n'}task=$id native evidence unavailable; investigate without acting"
       continue
     fi
@@ -424,7 +425,10 @@ lk_ready() {
     printf 'LOCKEDIN NEXT WORK (current task evidence; choose from this order, not notification FIFO; inspect current activity before action):\n'
     while IFS=$'\t' read -r rank due count created id priority; do
       if lk_task_show "$id" && fields=$(lk_task_fields); then
-        printf 'task=%s priority=%s created=%s deadline=%s\n%s\n' "$id" "$priority" "$created" "$([ "$due" = 9999999999 ] && printf none || printf '%s' "$due")" "$fields"
+        # The epoch is only the ordering key; people read the UTC deadline.
+        deadline_display=none
+        [ "$due" = 9999999999 ] || deadline_display=$(lk_epoch_iso "$due")
+        printf 'task=%s priority=%s created=%s deadline=%s\n%s\n' "$id" "$priority" "$created" "$deadline_display" "$fields"
       else
         case $? in
           3) printf 'task=%s needs native Owner, Finish line, Next action clarification before continuation\n' "$id" ;;
