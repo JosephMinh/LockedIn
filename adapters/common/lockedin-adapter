@@ -1,0 +1,795 @@
+# Shared helper for LockedIn coding-agent adapters.
+# shellcheck shell=bash
+#
+# Each adapters/<agent>/lockedin-<agent> sets ADAPTER_AGENT and ADAPTER_NAME,
+# sources this file, and calls adapter_main "$@". The agent-specific part is
+# only the native hook/plugin configuration documented in its README; this
+# file owns the LockedIn contract:
+#
+#   show <id>                  task_source record v1
+#   snapshot                    task_source structural digest
+#   active <id>                activity_probe (exit 0 only on positive evidence)
+#   delivery <id> <last>      delivery_probe (opaque digest or "-")
+#   notify                      notify_command (env + payload on stdin)
+#   hook [<event> [<session> [<cwd> [<prompt>]]]]
+#                               native hook handler and pending-notification drain
+#   session <id>              native session id known for a task
+#   pending-tasks              task ids with queued notifications
+#   pending-claim <id>        atomically claim the oldest pending notification
+#   pending-ack <id> <key> <via>
+#                               acknowledge a claim and record delivery evidence
+#   pending-release <id> <key>
+#                               return a claim to the pending queue
+#
+# State is owner-only (0700 directories, 0600 files) and symlinks are refused.
+# The core never sources this file.
+
+LOCKEDIN_HOME=${LOCKEDIN_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/lockedin}
+LOCKEDIN_TASKS=${LOCKEDIN_TASKS:-$LOCKEDIN_HOME/tasks}
+ADAPTER_ROOT=${LOCKEDIN_ADAPTER_HOME:-$LOCKEDIN_HOME/adapters}
+ADAPTER_DIR=$ADAPTER_ROOT/$ADAPTER_AGENT
+ADAPTER_TASKS_DIR=$ADAPTER_DIR/tasks
+ADAPTER_PENDING_DIR=$ADAPTER_DIR/pending
+ADAPTER_CLAIMED_DIR=$ADAPTER_DIR/claimed
+ADAPTER_DELIVERY_LOG=$ADAPTER_DIR/deliveries.log
+ADAPTER_ACTIVE_TTL=${LOCKEDIN_ADAPTER_ACTIVE_TTL:-900}
+
+case "$ADAPTER_ACTIVE_TTL" in
+  ''|*[!0-9]*) ADAPTER_ACTIVE_TTL=900 ;;
+esac
+
+adapter_usage() {
+  printf 'usage: lockedin-%s <show|snapshot|active|delivery|notify|hook|session|pending-tasks|pending-claim|pending-ack|pending-release> [args]\n' "$ADAPTER_AGENT"
+}
+
+adapter_trim() {  # <value>
+  local value=$1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s\n' "$value"
+}
+
+adapter_valid_id() {
+  [ -n "$1" ] && [ "$1" != . ] && [ "$1" != .. ] || return 1
+  case "$1" in
+    *[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+adapter_clean_field() {
+  printf '%s' "$1" | tr '\t\r\n' '   '
+}
+
+adapter_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || true; }
+adapter_uid() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null || true; }
+
+adapter_sha256_stream() {  # sha256 of stdin
+  local result
+  if command -v sha256sum >/dev/null 2>&1; then
+    result=$(sha256sum) || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    result=$(shasum -a 256) || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "${result%% *}"
+}
+
+adapter_sha256() {  # <text>
+  local result digest
+  if command -v sha256sum >/dev/null 2>&1; then
+    result=$(printf '%s' "$1" | sha256sum) || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    result=$(printf '%s' "$1" | shasum -a 256) || return 1
+  else
+    return 1
+  fi
+  digest=${result%% *}
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$digest"
+}
+
+adapter_dir_valid() {
+  [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -d "$1" ]; }
+}
+
+adapter_ensure_dir() {  # <path>
+  adapter_dir_valid "$1" || return 1
+  if [ ! -d "$1" ]; then
+    (umask 077; mkdir -p "$1") || return 1
+  fi
+  [ "$(adapter_mode "$1")" = 700 ] || chmod 700 "$1" || return 1
+  [ "$(adapter_uid "$1")" = "$(id -u)" ] || return 1
+}
+
+adapter_file_valid() {  # <path>: absent is valid; private regular file if present
+  [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; } || return 1
+  [ ! -e "$1" ] || { [ "$(adapter_mode "$1")" = 600 ] && [ "$(adapter_uid "$1")" = "$(id -u)" ]; }
+}
+
+adapter_atomic_write() {  # <path> <content>
+  local path=$1 content=$2 dir tmp
+  dir=${path%/*}
+  adapter_ensure_dir "$dir" || return 1
+  adapter_file_valid "$path" || return 1
+  tmp=$(umask 077; mktemp "$dir/.tmp.XXXXXX") || return 1
+  if ! printf '%s' "$content" > "$tmp" || ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$path"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+adapter_append_line() {  # <path> <line>
+  local path=$1 line=$2 dir
+  dir=${path%/*}
+  adapter_ensure_dir "$dir" || return 1
+  adapter_file_valid "$path" || return 1
+  if [ ! -e "$path" ]; then
+    (umask 077; : > "$path") || return 1
+    chmod 600 "$path" || return 1
+  fi
+  printf '%s\n' "$line" >> "$path" || return 1
+  [ "$(adapter_mode "$path")" = 600 ] || chmod 600 "$path" || return 1
+}
+
+# First top-level-ish string value for a JSON key. This is deliberately a
+# small, dependency-free reader: adapters cannot assume jq is installed.
+adapter_json_string() {  # <key> <json>
+  printf '%s' "$2" | awk -v want="$1" '
+    { s = s $0 " " }
+    END {
+      pat = "\"" want "\""
+      pos = 1
+      while ((p = index(substr(s, pos), pat)) > 0) {
+        p = pos + p - 1
+        rest = substr(s, p + length(pat))
+        if (rest ~ /^[ \t]*:/) {
+          colon = index(rest, ":")
+          rest = substr(rest, colon + 1)
+          sub(/^[ \t]*/, "", rest)
+          if (substr(rest, 1, 1) == "\"") {
+            rest = substr(rest, 2)
+            out = ""; esc = 0
+            for (i = 1; i <= length(rest); i++) {
+              c = substr(rest, i, 1)
+              if (esc) { out = out c; esc = 0; continue }
+              if (c == "\\") { esc = 1; continue }
+              if (c == "\"") { print out; exit }
+              out = out c
+            }
+            exit
+          }
+          pos = p + length(pat)
+          continue
+        }
+        pos = p + length(pat)
+      }
+    }
+  '
+}
+
+adapter_json_first_array_string() {  # <key> <json>
+  printf '%s' "$2" | awk -v want="$1" '
+    { s = s $0 " " }
+    END {
+      pat = "\"" want "\""
+      p = index(s, pat)
+      if (p == 0) exit
+      rest = substr(s, p + length(pat))
+      if (rest !~ /^[ \t]*:/) exit
+      rest = substr(rest, index(rest, ":") + 1)
+      sub(/^[ \t]*/, "", rest)
+      if (substr(rest, 1, 1) != "[") exit
+      rest = substr(rest, 2)
+      sub(/^[ \t]*/, "", rest)
+      if (substr(rest, 1, 1) != "\"") exit
+      rest = substr(rest, 2)
+      out = ""; esc = 0
+      for (i = 1; i <= length(rest); i++) {
+        c = substr(rest, i, 1)
+        if (esc) { out = out c; esc = 0; continue }
+        if (c == "\\") { esc = 1; continue }
+        if (c == "\"") { print out; exit }
+        out = out c
+      }
+    }
+  '
+}
+
+adapter_json_escape() {  # <text>
+  printf '%s' "$1" | tr '\r\n\t' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+adapter_state_path() {
+  printf '%s/%s/state\n' "$ADAPTER_TASKS_DIR" "$1"
+}
+
+# Read one task's hook state into ST_* globals.
+adapter_read_state() {  # <task-id>
+  local id=$1 file line key value
+  ST_AGENT='' ST_TASK='' ST_SESSION='' ST_CWD='' ST_STATE=''
+  ST_SINCE='' ST_STATE_SINCE='' ST_UPDATED=''
+  adapter_valid_id "$id" || return 1
+  file=$(adapter_state_path "$id")
+  adapter_file_valid "$file" || return 1
+  [ -f "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      agent) ST_AGENT=$value ;;
+      task) ST_TASK=$value ;;
+      session) ST_SESSION=$value ;;
+      cwd) ST_CWD=$value ;;
+      state) ST_STATE=$value ;;
+      since) ST_SINCE=$value ;;
+      state_since) ST_STATE_SINCE=$value ;;
+      updated) ST_UPDATED=$value ;;
+    esac
+  done < "$file"
+  [ "$ST_TASK" = "$id" ] || return 1
+  case "$ST_STATE" in active|idle|ended) ;; *) return 1 ;; esac
+  case "$ST_UPDATED" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+# Map a native hook event to the state it proves.
+adapter_event_state() {  # <event>
+  case "$1" in
+    UserPromptSubmit|PreToolUse|PostToolUse|PostToolUseFailure|PostToolBatch|\
+    PreModelRequest|PostModelRequest|BeforeAgent|BeforeModel|AfterModel|\
+    BeforeTool|AfterTool|\
+    beforeSubmitPrompt|preToolUse|postToolUse|postToolUseFailure|\
+    beforeShellExecution|afterShellExecution|beforeMCPExecution|afterMCPExecution|\
+    afterFileEdit|afterAgentResponse|afterAgentThought|subagentStart|subagentStop|\
+    input|before_agent_start|agent_start|turn_start|turn_end|\
+    tool_call|tool_result|tool_execution_start|tool_execution_update|tool_execution_end|\
+    message_start|message_end|before_provider_request|after_provider_response|\
+    prompt|context|generate|tool.execute.before|tool.execute.after|\
+    session.execution.started|session.execution.completed|session.step.started|\
+    session.step.streamed|session.step.ended|session.status)
+      printf 'active\n' ;;
+    Stop|Interrupt|StopFailure|AfterAgent|TeammateIdle|\
+    stop|agent_before_settle|agent_settled|agent_end|\
+    session.idle|session.execution.succeeded|session.execution.failed|session.execution.interrupted)
+      printf 'idle\n' ;;
+    SessionEnd|sessionEnd|session_shutdown|session.deleted|session.archived)
+      printf 'ended\n' ;;
+    SessionStart|sessionStart|session_start|session.created)
+      printf 'idle\n' ;;
+    *)
+      printf '\n' ;;
+  esac
+}
+
+adapter_write_state() {  # <task> <session> <cwd> <event>
+  local task=$1 session=$2 cwd=$3 event=$4 now old_since old_state old_since_state old_session old_cwd new_state content dir
+  adapter_valid_id "$task" || return 1
+  adapter_ensure_dir "$ADAPTER_ROOT" || return 1
+  adapter_ensure_dir "$ADAPTER_DIR" || return 1
+  adapter_ensure_dir "$ADAPTER_TASKS_DIR" || return 1
+  dir=$ADAPTER_TASKS_DIR/$task
+  adapter_ensure_dir "$dir" || return 1
+  now=$(date +%s)
+  case "$now" in ''|*[!0-9]*) return 1 ;; esac
+  old_since='' old_state='' old_since_state='' old_session='' old_cwd=''
+  if adapter_read_state "$task"; then
+    old_since=$ST_SINCE
+    old_state=$ST_STATE
+    old_since_state=$ST_STATE_SINCE
+    old_session=$ST_SESSION
+    old_cwd=$ST_CWD
+  fi
+  new_state=$(adapter_event_state "$event")
+  [ -n "$new_state" ] || new_state=${old_state:-idle}
+  [ -n "$session" ] || session=$old_session
+  [ -n "$cwd" ] || cwd=$old_cwd
+  [ -n "$old_since" ] || old_since=$now
+  if [ "$new_state" = "$old_state" ] && [ -n "$old_since_state" ]; then
+    old_since_state=$old_since_state
+  else
+    old_since_state=$now
+  fi
+  content=$(printf 'version=1\nagent=%s\ntask=%s\nsession=%s\ncwd=%s\nstate=%s\nsince=%s\nstate_since=%s\nupdated=%s\nevent=%s\n' \
+    "$ADAPTER_AGENT" "$task" "$session" "$(adapter_clean_field "$cwd")" "$new_state" \
+    "$old_since" "$old_since_state" "$now" "$(adapter_clean_field "$event")")
+  adapter_atomic_write "$dir/state" "$content"
+}
+
+adapter_is_active() {  # <task-id>
+  local now age
+  adapter_read_state "$1" || return 1
+  [ "$ST_STATE" = active ] || return 1
+  now=$(date +%s)
+  case "$now" in ''|*[!0-9]*) return 1 ;; esac
+  age=$((now - ST_UPDATED))
+  [ "$age" -ge 0 ] || age=1
+  [ "$age" -le "$ADAPTER_ACTIVE_TTL" ]
+}
+
+adapter_record_delivery() {  # <task> <via> <key> <sha256>
+  local task=$1 via=$2 key=$3 digest=$4 now line
+  adapter_valid_id "$task" || return 1
+  now=$(date +%s)
+  case "$now" in ''|*[!0-9]*) return 1 ;; esac
+  via=$(adapter_clean_field "$via")
+  key=$(adapter_clean_field "$key")
+  line=$(printf '%s\t%s\t%s\t%s\t%s' "$now" "$task" "${via:--}" "${key:--}" "$digest")
+  adapter_append_line "$ADAPTER_DELIVERY_LOG" "$line"
+}
+
+adapter_pending_dir() { printf '%s/%s\n' "$ADAPTER_PENDING_DIR" "$1"; }
+adapter_claimed_dir() { printf '%s/%s\n' "$ADAPTER_CLAIMED_DIR" "$1"; }
+
+# Claim the oldest pending notification for a task.
+# Sets ADAPTER_CLAIM_KEY, ADAPTER_CLAIM_PAYLOAD, ADAPTER_CLAIM_FILE.
+adapter_pending_claim() {  # <task-id>
+  local task=$1 dir cdir f base key payload claim
+  ADAPTER_CLAIM_KEY='' ADAPTER_CLAIM_PAYLOAD='' ADAPTER_CLAIM_FILE=''
+  adapter_valid_id "$task" || return 1
+  dir=$(adapter_pending_dir "$task")
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  [ "$(adapter_mode "$dir")" = 700 ] || return 1
+  [ "$(adapter_uid "$dir")" = "$(id -u)" ] || return 1
+  for f in "$dir"/*.msg; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    adapter_file_valid "$f" || return 1
+    key=$(sed -n 's/^key=//p' "$f" | head -1)
+    payload=$(sed -n 's/^payload=//p' "$f" | head -1)
+    [ -n "$key" ] && [ -n "$payload" ] || continue
+    cdir=$(adapter_claimed_dir "$task")
+    adapter_ensure_dir "$cdir" || return 1
+    base=${f##*/}
+    claim=$cdir/$base
+    mv -f -- "$f" "$claim" || continue
+    ADAPTER_CLAIM_KEY=$key
+    ADAPTER_CLAIM_PAYLOAD=$payload
+    # shellcheck disable=SC2034 # part of the claim result for callers
+    ADAPTER_CLAIM_FILE=$claim
+    return 0
+  done
+  return 1
+}
+
+adapter_pending_ack() {  # <task-id> <key> <via>
+  local task=$1 key=$2 via=$3 cdir f fkey payload digest
+  adapter_valid_id "$task" || return 1
+  cdir=$(adapter_claimed_dir "$task")
+  [ -d "$cdir" ] && [ ! -L "$cdir" ] || return 1
+  [ "$(adapter_mode "$cdir")" = 700 ] || return 1
+  [ "$(adapter_uid "$cdir")" = "$(id -u)" ] || return 1
+  for f in "$cdir"/*.msg; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    adapter_file_valid "$f" || return 1
+    fkey=$(sed -n 's/^key=//p' "$f" | head -1)
+    [ "$fkey" = "$key" ] || continue
+    payload=$(sed -n 's/^payload=//p' "$f" | head -1)
+    [ -n "$payload" ] || return 1
+    digest=$(adapter_sha256 "$key"$'\n'"$payload") || return 1
+    adapter_record_delivery "$task" "$via" "$key" "$digest" || return 1
+    rm -f -- "$f" || return 1
+    return 0
+  done
+  return 1
+}
+
+adapter_pending_release() {  # <task-id> <key>
+  local task=$1 key=$2 cdir pdir f fkey base
+  adapter_valid_id "$task" || return 1
+  cdir=$(adapter_claimed_dir "$task")
+  pdir=$(adapter_pending_dir "$task")
+  [ -d "$cdir" ] && [ ! -L "$cdir" ] || return 1
+  [ "$(adapter_mode "$cdir")" = 700 ] || return 1
+  [ "$(adapter_uid "$cdir")" = "$(id -u)" ] || return 1
+  for f in "$cdir"/*.msg; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    adapter_file_valid "$f" || return 1
+    fkey=$(sed -n 's/^key=//p' "$f" | head -1)
+    [ "$fkey" = "$key" ] || continue
+    adapter_ensure_dir "$pdir" || return 1
+    base=${f##*/}
+    mv -f -- "$f" "$pdir/$base" || return 1
+    return 0
+  done
+  return 1
+}
+
+adapter_pending_tasks() {
+  local d task
+  [ -d "$ADAPTER_PENDING_DIR" ] && [ ! -L "$ADAPTER_PENDING_DIR" ] || return 0
+  [ "$(adapter_mode "$ADAPTER_PENDING_DIR")" = 700 ] || return 1
+  [ "$(adapter_uid "$ADAPTER_PENDING_DIR")" = "$(id -u)" ] || return 1
+  for d in "$ADAPTER_PENDING_DIR"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    task=${d##*/}
+    adapter_valid_id "$task" || continue
+    for f in "$d"/*.msg; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      printf '%s\n' "$task"
+      break
+    done
+  done
+}
+
+# ---------------------------------------------------------------------------
+# task_source
+adapter_show() {  # <task-id>
+  local id=$1 file have_state=0 have_decl=0 line key value
+  local D_STATE='' D_HAS_STATE=0 D_HELD='' D_BLOCKED='' D_PRIORITY=''
+  local D_CREATED='' D_BLOCKED_BY='' D_REPO='' D_BODY=''
+  local state held blocked priority created blocked_by repo active spawn body
+  adapter_valid_id "$id" || return 2
+  if adapter_read_state "$id"; then have_state=1; fi
+  file=$LOCKEDIN_TASKS/$id.task
+  if [ -L "$file" ]; then
+    printf 'lockedin-%s: task file is a symlink: %s\n' "$ADAPTER_AGENT" "$file" >&2
+    return 2
+  fi
+  if [ -f "$file" ]; then
+    have_decl=1
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in ''|'#'*) continue ;; *': '*) ;; *) continue ;; esac
+      key=${line%%:*}
+      value=${line#*: }
+      case "$key" in
+        state) D_HAS_STATE=1; D_STATE=${value#\"}; D_STATE=${D_STATE%\"} ;;
+        held) D_HELD=${value#\"}; D_HELD=${D_HELD%\"} ;;
+        blocked) D_BLOCKED=${value#\"}; D_BLOCKED=${D_BLOCKED%\"} ;;
+        priority) D_PRIORITY=${value#\"}; D_PRIORITY=${D_PRIORITY%\"} ;;
+        created) D_CREATED=${value#\"}; D_CREATED=${D_CREATED%\"} ;;
+        blocked_by) D_BLOCKED_BY=${value#\"}; D_BLOCKED_BY=${D_BLOCKED_BY%\"} ;;
+        repo) D_REPO=${value#\"}; D_REPO=${D_REPO%\"} ;;
+        body)
+          D_BODY=$value
+          case "$D_BODY" in
+            \"*\") D_BODY=${D_BODY#\"}; D_BODY=${D_BODY%\"} ;;
+          esac
+          ;;
+      esac
+    done < "$file"
+  fi
+  [ "$have_state" -eq 1 ] || [ "$have_decl" -eq 1 ] || return 3
+
+  if [ "$D_HAS_STATE" -eq 1 ] && [ -n "$D_STATE" ]; then
+    state=$D_STATE
+  elif [ "$have_state" -eq 1 ]; then
+    case "$ST_STATE" in
+      active) state=in_flight ;;
+      ended) state='done' ;;
+      *) state=queued ;;
+    esac
+  else
+    state=queued
+  fi
+  held=${D_HELD:-no}
+  blocked=${D_BLOCKED:-no}
+  priority=${D_PRIORITY:--}
+  case "$state" in queued|in_flight|done|held) ;; *) printf 'lockedin-%s: invalid task state: %s\n' "$ADAPTER_AGENT" "$state" >&2; return 2 ;; esac
+  case "$held" in yes|no) ;; *) printf 'lockedin-%s: invalid held value: %s\n' "$ADAPTER_AGENT" "$held" >&2; return 2 ;; esac
+  case "$blocked" in yes|no) ;; *) printf 'lockedin-%s: invalid blocked value: %s\n' "$ADAPTER_AGENT" "$blocked" >&2; return 2 ;; esac
+  case "$priority" in [0-4]|-) ;; *) printf 'lockedin-%s: invalid priority: %s\n' "$ADAPTER_AGENT" "$priority" >&2; return 2 ;; esac
+  blocked_by=${D_BLOCKED_BY:-none}
+  repo=$D_REPO
+  if [ -z "$repo" ] || [ "$repo" = - ]; then
+    if [ "$have_state" -eq 1 ] && [ -n "$ST_CWD" ]; then repo=$ST_CWD; else repo=-; fi
+  fi
+  created=$D_CREATED
+  if [ -z "$created" ]; then
+    if [ "$have_state" -eq 1 ] && [ -n "$ST_SINCE" ]; then
+      created=$(date -u -d "@$ST_SINCE" +%Y-%m-%d 2>/dev/null || true)
+    fi
+    [ -n "$created" ] || created=-
+  fi
+  active=no
+  if [ "$have_state" -eq 1 ] && adapter_is_active "$id"; then active=yes; fi
+  spawn=''
+  if [ "$have_state" -eq 1 ] && [ -n "$ST_SESSION" ] && [ "$ST_SESSION" != "$id" ]; then
+    spawn=$ST_SESSION
+  fi
+  body=$D_BODY
+  if [ -z "$body" ]; then
+    body=$(printf 'Owner: %s\\nFinish line: Complete the work in the %s session\\nNext action: Continue the session%s' \
+      "$ADAPTER_NAME" "$ADAPTER_NAME" "$([ "$repo" = - ] || printf ' in %s' "$repo")")
+  fi
+  printf 'id: %s\n' "$id"
+  printf 'state: %s\n' "$state"
+  printf 'held: %s\n' "$held"
+  printf 'blocked: %s\n' "$blocked"
+  printf 'priority: %s\n' "$priority"
+  printf 'created: %s\n' "$created"
+  printf 'blocked_by: %s\n' "$blocked_by"
+  printf 'repo: %s\n' "$repo"
+  printf 'active: %s\n' "$active"
+  [ -z "$spawn" ] || printf 'spawn: %s\n' "$spawn"
+  printf 'body: "%s"\n' "$(adapter_clean_field "$body")"
+}
+
+adapter_snapshot() {
+  local d f id lines='' struct digest
+  if [ -d "$ADAPTER_TASKS_DIR" ] && [ ! -L "$ADAPTER_TASKS_DIR" ]; then
+    for d in "$ADAPTER_TASKS_DIR"/*; do
+      [ -d "$d" ] && [ ! -L "$d" ] || continue
+      id=${d##*/}
+      adapter_valid_id "$id" || continue
+      if adapter_read_state "$id"; then
+        lines="${lines}${id}|${ST_AGENT}|${ST_SESSION}|${ST_STATE}|${ST_STATE_SINCE}|${ST_SINCE}|${ST_CWD}"$'\n'
+      fi
+    done
+  fi
+  if [ -d "$LOCKEDIN_TASKS" ] && [ ! -L "$LOCKEDIN_TASKS" ]; then
+    for f in "$LOCKEDIN_TASKS"/*.task; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      struct=$(grep -Ev '^[[:space:]]*body:' "$f" 2>/dev/null || true)
+      lines="${lines}decl:${f##*/}:${struct}"$'\n'
+    done
+  fi
+  if [ -z "$lines" ]; then
+    digest=$(adapter_sha256 '') || return 1
+  else
+    digest=$(printf '%s' "$lines" | sort -u | adapter_sha256_stream) || return 1
+  fi
+  printf '%s\n' "$digest"
+}
+
+# ---------------------------------------------------------------------------
+# activity_probe / delivery_probe
+adapter_delivery() {  # <task-id> <last-reminder-epoch>
+  local id=$1 last=$2 rows digest
+  adapter_valid_id "$id" || return 1
+  case "$last" in ''|*[!0-9]*) return 1 ;; esac
+  adapter_file_valid "$ADAPTER_DELIVERY_LOG" || return 1
+  if [ ! -f "$ADAPTER_DELIVERY_LOG" ]; then
+    printf -- '-\n'
+    return 0
+  fi
+  rows=$(awk -F '\t' -v id="$id" -v last="$last" '
+    NF >= 5 && $2 == id && $1 + 0 > last + 0 {
+      printf "%s|%s|%s|%s|%s\n", $1, $2, $3, $4, $5
+    }
+  ' "$ADAPTER_DELIVERY_LOG" | sort -u)
+  if [ -z "$rows" ]; then
+    printf -- '-\n'
+    return 0
+  fi
+  digest=$(adapter_sha256 "$rows") || return 1
+  printf '%s\n' "$digest"
+}
+
+# ---------------------------------------------------------------------------
+# notify_command
+adapter_notify() {
+  local payload key epoch id tdir f exists=0 tmp name content
+  payload=$(cat)
+  if [ -z "$payload" ]; then payload=${LOCKEDIN_NOTIFICATION_PAYLOAD:-}; fi
+  payload=$(adapter_clean_field "$payload")
+  key=${LOCKEDIN_NOTIFICATION_KEY:-manual}
+  key=$(adapter_clean_field "$key")
+  [ -n "$key" ] || key=manual
+  epoch=${LOCKEDIN_NOTIFICATION_EPOCH:-$(date +%s)}
+  case "$epoch" in ''|*[!0-9]*) epoch=$(date +%s) ;; esac
+  id=$(printf '%s\n' "$payload" | sed -n 's/.*task=\([A-Za-z0-9._-]*\).*/\1/p' | head -1)
+  [ -n "$id" ] || id=${LOCKEDIN_TASK_ID:-}
+  if ! adapter_valid_id "$id"; then
+    printf 'lockedin-%s: notification payload has no valid task id\n' "$ADAPTER_AGENT" >&2
+    return 2
+  fi
+  [ -n "$payload" ] || { printf 'lockedin-%s: empty notification payload\n' "$ADAPTER_AGENT" >&2; return 2; }
+  adapter_ensure_dir "$ADAPTER_ROOT" || return 1
+  adapter_ensure_dir "$ADAPTER_DIR" || return 1
+  adapter_ensure_dir "$ADAPTER_PENDING_DIR" || return 1
+  tdir=$(adapter_pending_dir "$id")
+  adapter_ensure_dir "$tdir" || return 1
+  for f in "$tdir"/*.msg; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    if [ "$(sed -n 's/^key=//p' "$f" | head -1)" = "$key" ]; then
+      exists=1
+      break
+    fi
+  done
+  [ "$exists" -eq 0 ] || return 0
+  content=$(printf 'key=%s\nepoch=%s\npayload=%s\n' "$key" "$epoch" "$payload")
+  tmp=$(umask 077; mktemp "$tdir/.tmp.XXXXXX") || return 1
+  if ! printf '%s' "$content" > "$tmp" || ! chmod 600 "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  name=$(printf '%020d-%s-%s.msg' "$epoch" "$$" "${RANDOM:-0}")
+  while [ -e "$tdir/$name" ]; do
+    name=$(printf '%020d-%s-%s.msg' "$epoch" "$$" "$(( ${RANDOM:-0} + 1 ))")
+  done
+  if ! mv -f -- "$tmp" "$tdir/$name"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Native hook bridge
+adapter_hook_can_drain() {  # <event>
+  case "$ADAPTER_AGENT:$1" in
+    claude-code:SessionStart|claude-code:UserPromptSubmit|claude-code:PreToolUse|claude-code:PostToolUse|claude-code:Stop) return 0 ;;
+    codex:SessionStart|codex:UserPromptSubmit|codex:PreToolUse|codex:PostToolUse|codex:Stop) return 0 ;;
+    gemini:SessionStart|gemini:BeforeAgent|gemini:AfterTool|gemini:AfterAgent) return 0 ;;
+    cursor:sessionStart|cursor:postToolUse|cursor:postToolUseFailure|cursor:stop) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+adapter_hook_inbound_prompt_event() {  # <event>
+  case "$ADAPTER_AGENT:$1" in
+    claude-code:UserPromptSubmit|codex:UserPromptSubmit|gemini:BeforeAgent|cursor:beforeSubmitPrompt|pi:input|opencode:prompt) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+adapter_hook_output() {  # <event> <payload>; prints native JSON output
+  local event=$1 payload=$2 escaped
+  escaped=$(adapter_json_escape "$payload")
+  case "$ADAPTER_AGENT" in
+    claude-code)
+      printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"%s"}}' "$(adapter_json_escape "$event")" "$escaped"
+      ;;
+    codex)
+      if [ "$event" = Stop ]; then
+        printf '{"decision":"block","reason":"%s"}' "$escaped"
+      else
+        printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"%s"}}' "$(adapter_json_escape "$event")" "$escaped"
+      fi
+      ;;
+    gemini)
+      if [ "$event" = AfterAgent ]; then
+        printf '{"decision":"deny","reason":"%s"}' "$escaped"
+      else
+        printf '{"hookSpecificOutput":{"hookEventName":"%s","additionalContext":"%s"}}' "$(adapter_json_escape "$event")" "$escaped"
+      fi
+      ;;
+    cursor)
+      case "$event" in
+        stop) printf '{"followup_message":"%s"}' "$escaped" ;;
+        *) printf '{"additional_context":"%s"}' "$escaped" ;;
+      esac
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+adapter_hook() {
+  local event='' session='' cwd='' prompt='' input='' task='' drain_output='' output='' default_output='' state_ok=1
+  if [ "$#" -ge 2 ] && [ -n "${2:-}" ]; then
+    event=${1:-}
+    session=${2:-}
+    cwd=${3:-}
+    prompt=${4:-}
+    [ -n "$prompt" ] || prompt=${LOCKEDIN_HOOK_PROMPT:-}
+  else
+    event=${1:-}
+    input=$(cat)
+    if [ -z "$event" ]; then event=$(adapter_json_string hook_event_name "$input"); fi
+    session=$(adapter_json_string session_id "$input")
+    [ -n "$session" ] || session=$(adapter_json_string conversation_id "$input")
+    [ -n "$session" ] || session=$(adapter_json_string sessionId "$input")
+    cwd=$(adapter_json_string cwd "$input")
+    if [ -z "$cwd" ]; then cwd=$(adapter_json_first_array_string workspace_roots "$input"); fi
+    prompt=$input
+  fi
+  if [ -z "$cwd" ]; then
+    cwd=${CURSOR_PROJECT_DIR:-${GEMINI_CWD:-${PWD:-}}}
+  fi
+  if [ -z "$session" ]; then session=${LOCKEDIN_TASK_ID:-}; fi
+  task=${LOCKEDIN_TASK_ID:-$session}
+  if ! adapter_valid_id "$session" || ! adapter_valid_id "$task"; then
+    # Never break an agent hook over malformed or missing native context.
+    adapter_hook_default_output "$event"
+    return 0
+  fi
+  if ! adapter_write_state "$task" "$session" "$cwd" "$event"; then
+    state_ok=0
+  fi
+  if [ "$state_ok" -eq 1 ] && adapter_hook_inbound_prompt_event "$event" && [ -n "$prompt" ]; then
+    local prompt_digest
+    prompt_digest=$(adapter_sha256 "$prompt" 2>/dev/null || true)
+    if [ -n "$prompt_digest" ]; then
+      adapter_record_delivery "$task" "inbound-$event" - "$prompt_digest" || true
+    fi
+  fi
+  if [ "$state_ok" -eq 1 ] && adapter_hook_can_drain "$event"; then
+    if adapter_pending_claim "$task"; then
+      output=$(adapter_hook_output "$event" "$ADAPTER_CLAIM_PAYLOAD" 2>/dev/null || true)
+      if [ -n "$output" ] && adapter_pending_ack "$task" "$ADAPTER_CLAIM_KEY" "hook-$event"; then
+        drain_output=$output
+      else
+        adapter_pending_release "$task" "$ADAPTER_CLAIM_KEY" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  default_output=$(adapter_hook_default_output "$event")
+  if [ -n "$drain_output" ]; then
+    printf '%s\n' "$drain_output"
+  elif [ -n "$default_output" ]; then
+    printf '%s\n' "$default_output"
+  fi
+  return 0
+}
+
+adapter_hook_default_output() {  # <event>
+  case "$ADAPTER_AGENT" in
+    cursor)
+      case "$1" in
+        preToolUse) printf '{"permission":"allow"}' ;;
+        beforeSubmitPrompt) printf '{"continue":true}' ;;
+        *) printf '{}' ;;
+      esac
+      ;;
+    claude-code|codex|gemini)
+      printf '{}'
+      ;;
+    *)
+      printf ''
+      ;;
+  esac
+}
+
+adapter_session() {  # <task-id>
+  adapter_read_state "$1" || return 1
+  [ -n "$ST_SESSION" ] || return 1
+  printf '%s\n' "$ST_SESSION"
+}
+
+adapter_main() {
+  local cmd=${1:-}
+  [ "$#" -eq 0 ] || shift
+  case "$cmd" in
+    show)
+      [ "$#" -eq 1 ] || { adapter_usage >&2; return 2; }
+      adapter_show "$1"
+      ;;
+    snapshot)
+      [ "$#" -eq 0 ] || { adapter_usage >&2; return 2; }
+      adapter_snapshot
+      ;;
+    active)
+      [ "$#" -eq 1 ] || { adapter_usage >&2; return 2; }
+      adapter_is_active "$1"
+      ;;
+    delivery)
+      [ "$#" -eq 2 ] || { adapter_usage >&2; return 2; }
+      adapter_delivery "$1" "$2"
+      ;;
+    notify)
+      [ "$#" -eq 0 ] || { adapter_usage >&2; return 2; }
+      adapter_notify
+      ;;
+    hook)
+      adapter_hook "$@"
+      ;;
+    session)
+      [ "$#" -eq 1 ] || { adapter_usage >&2; return 2; }
+      adapter_session "$1"
+      ;;
+    pending-tasks)
+      [ "$#" -eq 0 ] || { adapter_usage >&2; return 2; }
+      adapter_pending_tasks
+      ;;
+    pending-claim)
+      [ "$#" -eq 1 ] || { adapter_usage >&2; return 2; }
+      adapter_pending_claim "$1" || return 1
+      printf '%s\t%s\n' "$ADAPTER_CLAIM_KEY" "$ADAPTER_CLAIM_PAYLOAD"
+      ;;
+    pending-ack)
+      [ "$#" -eq 3 ] || { adapter_usage >&2; return 2; }
+      adapter_pending_ack "$1" "$2" "$3"
+      ;;
+    pending-release)
+      [ "$#" -eq 2 ] || { adapter_usage >&2; return 2; }
+      adapter_pending_release "$1" "$2"
+      ;;
+    *)
+      adapter_usage >&2
+      return 2
+      ;;
+  esac
+}

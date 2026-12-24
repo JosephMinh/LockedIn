@@ -16,6 +16,8 @@ never depend on firstmate, Pi, or any one agent harness in its core.
 - `lib/lockedin-scan.sh` - scan/needed/ready/report-failure.
 - `lib/lockedin-audit.sh` - weekly audit and findings.
 - `lib/lockedin-intake.sh` - owner-gated accept/enroll/cancel/revoke.
+- `adapters/common/lockedin-adapter` - shared contract/state helper for the coding-agent adapters.
+- `adapters/{claude-code,codex,pi,opencode,gemini,cursor}/` - optional, operator-configured coding-agent adapters (Pi and OpenCode include the extension/plugin glue). The core never sources them.
 - `adapters/firstmate/` - optional, operator-configured firstmate bridge. The core never sources it.
 - `docs/interface.md` - the stable CLI, record, ledger, queue, and adapter contract.
 
@@ -40,8 +42,10 @@ never depend on firstmate, Pi, or any one agent harness in its core.
   analyzes one file at a time, so annotate genuinely shared values with a targeted
   `# shellcheck disable=SC2034` instead of disabling whole files.
 - Tests drive a fake clock by putting a `date` stub first on `PATH`; they never
-  contact Discord (the sender is a stub).
-- The repository is private. Work on a branch, open a PR, never push to main.
+  contact Discord (the sender is a stub). Adapter tests (`tests/adapter-*.test.sh`)
+  exercise the executables and the Pi/OpenCode Node bridges against isolated
+  `LOCKEDIN_HOME` fixtures.
+- The repository is public (https://github.com/JosephMinh/LockedIn). Work on a branch, open a PR, never push to main.
 
 ## Maintaining this file
 

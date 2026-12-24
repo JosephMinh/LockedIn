@@ -192,6 +192,30 @@ An optional firstmate adapter (task source, activity probe, delivery probe, and
 wake-queue notification bridge) lives in
 [`adapters/firstmate`](adapters/firstmate/README.md). The core never sources it.
 
+### Coding-agent adapters
+
+Optional, operator-configured adapters for the six most common coding agents
+live under `adapters/`. Each is a thin executable over the shared helper in
+[`adapters/common`](adapters/common/README.md) and implements the same
+`task_source`, `activity_probe`, `delivery_probe`, and `notify_command`
+contract using the agent's documented hooks or extension API. The core never
+sources them.
+
+| Agent | Adapter | Hook guidance |
+| --- | --- | --- |
+| Claude Code | [`adapters/claude-code`](adapters/claude-code/lockedin-claude) | [README](adapters/claude-code/README.md) |
+| Codex CLI | [`adapters/codex`](adapters/codex/lockedin-codex) | [README](adapters/codex/README.md) |
+| Pi | [`adapters/pi`](adapters/pi/lockedin-pi) | [README](adapters/pi/README.md) |
+| OpenCode | [`adapters/opencode`](adapters/opencode/lockedin-opencode) | [README](adapters/opencode/README.md) |
+| Gemini CLI | [`adapters/gemini`](adapters/gemini/lockedin-gemini) | [README](adapters/gemini/README.md) |
+| Cursor | [`adapters/cursor`](adapters/cursor/lockedin-cursor) | [README](adapters/cursor/README.md) |
+
+Tasks are keyed by the agent's native session id by default, or by
+`LOCKEDIN_TASK_ID` when you want to bind a session to an existing commitment id.
+An optional declaration at `$LOCKEDIN_HOME/tasks/<id>.task` supplies the body;
+otherwise the adapter synthesizes a valid `Owner`/`Finish line`/`Next action`.
+Activity is positive hook/plugin evidence only, never a session-file mtime.
+
 ## Tests
 
 ```sh
@@ -202,7 +226,9 @@ The suite covers active-work silence, silent tripling to the cap, one Discord
 notice per day, weak-only activity immunity, action/strong resets, held/done
 cadence reset, the owner-gated ledger, notification dispatch, scan-failure
 recording and audit surfacing, enrollment race recovery, the weekly audit,
-and shell syntax plus `shellcheck` when installed.
+and shell syntax plus `shellcheck` when installed. It also exercises the
+shared coding-agent adapter contract for all six adapters, the Pi extension and
+OpenCode plugin bridges, and an end-to-end adapter-driven LockedIn commitment.
 
 ## License
 

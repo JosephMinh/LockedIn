@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# LockedIn adapter for Pi.
+# Implements task_source, activity_probe, delivery_probe, notify_command, and
+# the documented Pi hook bridge. See adapters/pi/README.md.
+set -eu
+# shellcheck disable=SC2034 # consumed by adapters/common/lockedin-adapter
+ADAPTER_AGENT=pi
+# shellcheck disable=SC2034 # consumed by adapters/common/lockedin-adapter
+ADAPTER_NAME='Pi'
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$SELF_DIR/../common/lockedin-adapter"
+adapter_main "$@"

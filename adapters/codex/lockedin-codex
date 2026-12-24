@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# LockedIn adapter for Codex CLI.
+# Implements task_source, activity_probe, delivery_probe, notify_command, and
+# the documented Codex CLI hook bridge. See adapters/codex/README.md.
+set -eu
+# shellcheck disable=SC2034 # consumed by adapters/common/lockedin-adapter
+ADAPTER_AGENT=codex
+# shellcheck disable=SC2034 # consumed by adapters/common/lockedin-adapter
+ADAPTER_NAME='Codex CLI'
+SELF_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$SELF_DIR/../common/lockedin-adapter"
+adapter_main "$@"
